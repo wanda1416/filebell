@@ -16,15 +16,17 @@
 |---|---|---|
 | OBSERVE 观察模式（v0.2.0） | ETW 文件 + 进程链采集 → 真正执行者（Python/脚本）识别 → SQLite 策略审计库 → 控制管道热生效 → 二级弹层 Slint UI | ✅ 已完成，单元测试与 release 构建通过 |
 | PROTECT-M1 | Minifilter 硬编码拦截 `C:\FileBellTest` | ✅ 已编译出未签名 `FileBell.sys`（观察模式不加载） |
-| PROTECT-M2 | Filter Communication Port + Cancel-Safe Queue + 审批弹窗（挂起/放行/超时拒绝） | ⬜ 未开始 |
-| PROTECT-M3 | SQLite 规则/日志、忽略名单 | ⬜ 未开始 |
+| PROTECT-M2 | `\FileBellPort` 通信端口 + 协议 v2 + 动态目录同步 + 读写删判定 | 🟡 驱动与 service 已实现；`--approve` 审批弹窗未完成 |
+| PROTECT-M3 | `IRP_MJ_SET_INFORMATION` 防删除/重命名、忽略名单 | ⬜ 未完成（SQLite 规则与审计已前置） |
 
-**下一步优先做 PROTECT-M2**，但开始前先确认：未签名驱动只能在测试签名环境加载，需先和用户确认是否继续走驱动路线，还是先把观察模式做扎实。
+**下一步**：完成 `filebell-window.exe --approve` 审批弹窗（倒计时、仅本次/此脚本/始终、超时拒绝），并收紧控制管道权限（PROTECT 模式仅 `SY+BA`，见 [docs/REVIEW.md](docs/REVIEW.md) 遗留项）。
+
+开始驱动路线前需确认：未签名驱动只能在测试签名环境加载。
 
 观察模式可独立增强的方向（不依赖驱动）：
-- 保护目录热重载（目前改 `config.ini` 后需重启服务）。
 - 用 `DesiredAccess` 区分「枚举目录」与「真正读取」——ETW 的 Create 事件不带此字段，可能需要换 provider 或接受限制。
 - 高 I/O 丢事件的恢复/告警。
+- 控制面/审计库的 ACL 加固与调用者身份校验。
 
 ## 3. 如何构建、测试、验证
 

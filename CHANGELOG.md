@@ -2,6 +2,32 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本遵循语义化版本。未发布的改动记在「未发布」下，确认可交付后再打版本号与日期。
 
+## [未发布]
+
+发布前全面 review（v0.2.0 之后）的成果与修复。
+
+### 新增
+
+- `driver/`：PROTECT-M2 通信端口 `\FileBellPort`、协议 v2、`SYNC_DIRS` 动态目录下发、读/写/删判定（默认不加载）。
+- `service/`：对接内核端口 `DriverBridge`；托盘退出时经控制管道优雅停止服务。
+- `ui/`：默认软件渲染以兼容虚拟机；主窗口右侧内容溢出裁切修复；动态显示内核连接状态。
+- `scripts/sign-driver-test.ps1`：虚拟机测试签名脚本。
+
+### 修复
+
+- `service/src/paths.rs`：设备前缀按字节切片改为 `get(..)`，非 ASCII/UNC 路径切在多字节字符中间不再 panic。
+- `service/src/db.rs`：`protected_dirs` 的 `created_at/updated_at` 改用 SQLite 本地时间（原为硬编码日期），`update_dir` 同步刷新 `updated_at`。
+- `service/src/db.rs`：`exe` 规则只按规范化完整路径匹配，移除「同 basename 即命中」的授权绕过面。
+- `ui/src/{shared,control,pipe}.rs`：统一 `ReadFile` 的 extern 签名（`*mut c_void`），消除 `clashing_extern_declarations`。
+- `ui/src/bin/filebell-window.rs`：一键启动后的等待由阻塞 UI 线程改为 `slint::Timer::single_shot`。
+- `driver/src/Driver.c` + `Port.c`：卸载顺序改为「关端口 → `FltUnregisterFilter` → 释放端口锁」，避免在途回调访问已删除的 push lock。
+- `driver/src/PreCreate.c`：`MAXIMUM_ALLOWED` / `GENERIC_ALL` 归入写权限判定。
+- `protocol/Protocol.h`：`FILEBELL_MAX_MESSAGE_SIZE` 由 4096 修正为 65536，与 `SYNC_DIRS` 实际大小一致。
+
+### 已知问题
+
+见 [docs/REVIEW.md](docs/REVIEW.md)：控制面 ACL 与调用者校验、驱动 client port UAF 窗口、ETW 回调线程同步 IO、UI 同步 IPC 无超时等，列为后续项。
+
 ## [0.2.0] - 2026-11-30
 
 结构化目录管理、真正执行者（Python/脚本）识别、SQLite 审计与热生效控制面落地。

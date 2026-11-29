@@ -7,7 +7,7 @@
 | 模式 | 实现位置 | 拦截 | 适用 |
 |---|---|---|---|
 | OBSERVE（默认，已实现） | `service/` ETW + `ui/` 托盘 | 否 | 只想被提醒、不能接受任何拦截风险 |
-| PROTECT（规划） | `driver/` Minifilter + `service/` 端口 + `ui/` 审批窗口 | 是 | 需要真正阻止访问 |
+| PROTECT（M2 端口已实现，审批弹窗未完成） | `driver/` Minifilter + `service/` 端口 + `ui/` 审批窗口 | 是 | 需要真正阻止访问 |
 
 两种模式共用目录边界匹配语义。OBSERVE 不加载 `driver/`，`protocol/` 的结构只在 PROTECT 使用。
 
@@ -18,11 +18,13 @@ Microsoft-Windows-Kernel-File（ETW）
         │  Create（ID 12/13，keyword 0x80）
         ▼
 filebell-service.exe（LocalSystem / 管理员）
-        │  TDH 解码 FileName · NT 路径转盘符 · 边界匹配 · 10s 去重
-        ├──► CSV 日志（%ProgramData%\Filebell\logs）
-        └──► 命名管道 ──► filebell-ui.exe 托盘气泡
-                              │ 右键「打开主窗口」
-                              └──► filebell-window.exe（Slint，关闭即退出）
+        │  TDH 解码 FileName · 进程链与执行者识别 · NT 路径转盘符 · 边界匹配 · 去重
+        ├──► SQLite 策略/审计库（%ProgramData%\Filebell\filebell.db）
+        ├──► CSV 告警日志（%ProgramData%\Filebell\logs）
+        ├──► \\.\pipe\filebell-alerts ──► filebell-ui.exe 托盘气泡
+        │                                  │ 右键「打开主窗口」
+        │                                  └──► filebell-window.exe（Slint，关闭即退出）
+        └──◄ \\.\pipe\filebell-control ◄── 主窗口：目录/规则/设置热生效、审计查询
 ```
 
 UI 拆成两个进程，是为了让常驻部分足够轻：
@@ -70,9 +72,9 @@ OBSERVE 与 PROTECT 共用同一套双进程 UI（见上一节）：
 - 驱动只拦 `IRP_MJ_CREATE`。放行后的句柄，其后续读写不再经过询问。
 - PROTECT 的审批交互落在 `filebell-window.exe`，OBSERVE 的只读展示也落在同一进程，切换模式不新增进程模型。
 
-## PROTECT-M1：硬编码拦截
+## PROTECT-M1 / M2：内核链路
 
-当前驱动只实现 M1，用于验证内核链路（观察模式不需要它）：
+M1 验证内核链路（硬编码前缀）；M2 已实现通信端口与协议 v2，审批弹窗待补（观察模式不需要这些）。
 
 1. `DriverEntry` 注册并启动 Minifilter。
 2. `FileBellPreCreate` 只处理用户态请求。
@@ -83,6 +85,8 @@ OBSERVE 与 PROTECT 共用同一套双进程 UI（见上一节）：
 M1 不弹窗、不挂起、不落日志。目录本身不拦截，避免 Explorer 卡死。
 
 M1 只比较卷内相对路径，所以所有卷上的 `\FileBellTest` 都会被保护；M3 引入卷标识后改为按「卷 + 相对路径」生效。
+
+M2 现状（代码已实现、默认不加载）：`\FileBellPort` 通信端口（`MaxConnections=1`）+ 协议 v2 + 服务下发 `SYNC_DIRS` 动态目录表 + `Read/Write/Delete` 判定；未命中允许规则时 `default_deny` 直接拒绝。尚未完成的是 `--approve` 审批弹窗（当前无法人工放行，只能靠预置规则）。
 
 ## 失败策略
 
@@ -106,7 +110,7 @@ M1 只比较卷内相对路径，所以所有卷上的 `\FileBellTest` 都会被
 | 服务 | std 线程 + 阻塞 IO，线程栈 256–512KB，不引入 async runtime |
 | UI | 托盘常驻进程不链接 UI 框架；Slint 主窗口独立进程，关闭即退出、内存整体释放 |
 | 空闲 | 等待停止事件与设备/端口事件，不轮询 |
-| SQLite（M3） | `cache_size=-2000`、WAL、`synchronous=NORMAL`，日志定期清理 |
+| SQLite（已实现） | `cache_size=-2000`、WAL、`synchronous=NORMAL`，审计记录定期清理 |
 | 驱动 | 只保留保护前缀表与规则哈希表，挂起队列有界 |
 
 全组件常驻目标 20–40MB。

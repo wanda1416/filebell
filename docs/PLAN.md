@@ -126,10 +126,9 @@ PRAGMA foreign_keys = ON;
 - 常规 Windows 11 生产运行需 EV 代码签名 + WHQL Attestation Signing；未启用内核保护时，系统默认以 OBSERVE 模式零风险运行。
 
 ---
-### Phase 1：服务底座升级、并发修复与执行者识别（不依赖驱动） ✅ 已完成
 ## 6. 分阶段执行计划与验收标准
 
-### Phase 1：服务底座升级、并发修复与执行者识别（不依赖驱动）
+### Phase 1：服务底座升级、并发修复与执行者识别（不依赖驱动） ✅ 已完成
 - **任务清单**：
   1. 修复 v0.1.0 代码审计隐患：
      - `service/src/notify.rs`：引入有界通道 + 独立发送线程，彻底解耦 ETW 回调与同步管道写，消除句柄并发关闭竞态。
@@ -144,7 +143,6 @@ PRAGMA foreign_keys = ON;
   - 用 `python.exe test.py` 与 `python.exe -c "..."` 访问受保护目录时，SQLite 中准确记录脚本路径与父进程调用链。
   - 托盘常驻内存仍维持 ≤ 12MB。
 ### Phase 2：Slint 主窗口结构化 UI 重构（不依赖驱动） ✅ 已完成
-### Phase 2：Slint 主窗口结构化 UI 重构（不依赖驱动）
 - **任务清单**：
   1. `ui/src/bin/filebell-window.rs` 接入 `\\.\pipe\filebell-control`，移除直写 `config.ini` 逻辑。
   2. 集成 Windows 原生文件夹选择器（`IFileOpenDialog`）。
@@ -153,16 +151,12 @@ PRAGMA foreign_keys = ON;
 - **验收标准**：
   - 全程无需手写任何文本配置文件即可完成「添加目录 → 查看 Python 脚本访问 → 按脚本添加规则 → 热生效」。
 ### Phase 3：行为审计管理增强（不依赖驱动） ✅ 已完成
-
-### Phase 3：行为审计管理增强（不依赖驱动）
 - **任务清单**：
   1. 行为审计页支持按目录、时间范围、动作、决策、关键字多维组合筛选。
   2. 支持「时间明细」与「按执行者聚合」双视图，点开单条查看完整命令行与父进程调用链。
   3. 支持一键导出 CSV / JSON；后台自动按天数/体积清理旧审计记录。
 - **验收标准**：
-### Phase 4：PROTECT-M2/M3 内核拦截与审批弹窗（需测试签名环境） ⬜ 待启动
-
-### Phase 4：PROTECT-M2/M3 内核拦截与审批弹窗（需测试签名环境）
+### Phase 4：PROTECT-M2/M3 内核拦截与审批弹窗（需测试签名环境） 🟡 端口与协议 v2 已实现，审批弹窗待做
 - **任务清单**：
   1. 修复 `driver/src/PreCreate.c` 粗粒度 fail-closed 问题，实现读写权限判定。
   2. 升级 `protocol/Protocol.h` 至 v2，实现 `FltCbdqInitialize` + `\FileBellPort` + `PsSetCreateProcessNotifyRoutineEx` + 动态目录同步。

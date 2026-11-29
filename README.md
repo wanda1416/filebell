@@ -10,8 +10,8 @@ Filebell 是 Windows 11 x64 的本地文件访问提示工具。它不查毒、�
 
 | 模式 | 机制 | 是否拦截 | 状态 |
 |---|---|---|---|
-| **观察模式（OBSERVE）** | 用户态 ETW 实时读取文件 Create 事件，命中后写日志 + 托盘气泡 | **否，仅提示** | 已实现，默认模式 |
-| 审批模式（PROTECT） | Minifilter 驱动挂起请求，用户决定后放行 | 是 | 驱动原型已编译，未启用 |
+| **观察模式（OBSERVE）** | 用户态 ETW 实时读取文件 Create 事件，命中后写审计库 + 托盘气泡 | **否，仅提示** | 已实现，默认模式 |
+| 审批模式（PROTECT） | Minifilter 驱动挂起请求，用户决定后放行 | 是 | M2 端口/协议 v2/读写删判定已实现，审批弹窗未完成，默认不加载 |
 
 观察模式不加载驱动、不注入、不改任何进程，事件到达时访问已经发生，因此**不可能卡住应用**，也不存在「驱动异常导致全面拒绝」的风险。
 
@@ -19,10 +19,10 @@ Filebell 是 Windows 11 x64 的本地文件访问提示工具。它不查毒、�
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
-| OBSERVE | ETW `Microsoft-Windows-Kernel-File` 采集、目录边界匹配、去重、CSV 日志、命名管道托盘提示 | 已完成，本机实测通过 |
-| PROTECT-M1 | 硬编码保护 `C:\FileBellTest`，命中返回 `STATUS_ACCESS_DENIED` | 代码完成，已编译出未签名的 `FileBell.sys` |
-| PROTECT-M2 | Filter Communication Port + Cancel-Safe Queue + 审批弹窗 | 未开始 |
-| PROTECT-M3 | SQLite 规则/日志、忽略名单、日志窗口 | 未开始 |
+| OBSERVE（v0.2.0） | ETW 文件 + 进程链采集、真正执行者（Python/脚本）识别、SQLite 策略审计、控制管道热生效、四页 Slint UI | 已完成，单元测试与 release 构建通过 |
+| PROTECT-M1 | 硬编码保护 `C:\FileBellTest`，命中返回 `STATUS_ACCESS_DENIED` | 已编译出未签名的 `FileBell.sys`（观察模式不加载） |
+| PROTECT-M2 | `\FileBellPort` 通信端口、协议 v2、动态目录同步、读写删判定 | 驱动与 service 已实现；`--approve` 审批弹窗未完成 |
+| PROTECT-M3 | `IRP_MJ_SET_INFORMATION` 防删除/重命名、忽略名单 | 未完成（SQLite 规则与审计已在 0.2.0 前置落地） |
 
 ## 快速开始（观察模式）
 
@@ -32,11 +32,13 @@ Filebell 是 Windows 11 x64 的本地文件访问提示工具。它不查毒、�
 cargo build --release --manifest-path service\Cargo.toml
 cargo build --release --manifest-path ui\Cargo.toml
 
-# 托盘程序（普通 PowerShell）
-.\ui\target\release\filebell-ui.exe
+# 一步启动（脚本会把三个 exe 汇总到 dist\，托盘自动拉起服务）
+.\scripts\build.ps1
+.\dist\filebell-ui.exe
 
-# 观察服务（管理员 PowerShell）
-.\service\target\release\filebell-service.exe --console
+# 或分开运行
+.\ui\target\release\filebell-ui.exe          # 托盘（普通权限）
+.\service\target\release\filebell-service.exe --console   # 服务（管理员）
 ```
 
 首次启动会自动生成 `%ProgramData%\Filebell\config.ini`，默认保护 `C:\FileBellTest`。造一个文件验证：
@@ -54,7 +56,7 @@ Get-Content C:\FileBellTest\secret.txt
 
 托盘与主窗口是两个进程：`filebell-ui.exe` 是纯原生 Win32 托盘，常驻时内存很低；点「打开主窗口」才启动 `filebell-window.exe`（Slint 界面），关闭窗口即退出该进程，界面框架占用的内存随之释放，托盘继续常驻。
 
-主窗口三页：**概览**（服务状态、保护目录、今日统计、最近一条）、**通知历史**（读取当天 CSV，刷新 / 打开日志目录）、**设置**（编辑 `config.ini`，保存后重启服务生效）。
+主窗口四页：**受保护目录**（目录卡片列表 + 详情，添加/编辑走独立弹层，路径用系统文件夹选择器）、**行为审计**（多维筛选、时间明细/按执行者聚合双视图、调用链详情、导出 CSV）、**概览**（服务与驱动状态、今日命中统计）、**全局设置**（解释器名单、忽略进程、日志保留策略）。目录与规则变更经控制管道交给后台服务校验并**热生效**，无需重启。
 
 版本变更见 [CHANGELOG.md](CHANGELOG.md)，全部文档见 [docs/](docs/README.md)。
 
@@ -65,7 +67,7 @@ sc.exe create FileBell binPath= "C:\path\to\filebell-service.exe" start= auto
 sc.exe start FileBell
 ```
 
-配置项、权限与限制见 [docs/OBSERVE.md](docs/OBSERVE.md)。
+配置项、权限与限制见 [docs/OBSERVE.md](docs/OBSERVE.md)。v0.2.0 起配置与审计存于 `%ProgramData%\Filebell\filebell.db`（SQLite），旧 `config.ini` 会自动迁移。
 
 ## 目录
 
