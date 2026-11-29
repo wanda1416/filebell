@@ -1,35 +1,48 @@
 //! Filebell 托盘程序（原生 Win32，单进程）。
 //!
-//! M1 阶段只提供托盘图标与退出菜单，不弹授权窗口。
-//! M2 起由服务推送授权请求，在这里创建审批窗口；M3 增加日志窗口。
+//! 当前为观察模式：通过命名管道接收服务推送的「文件被打开」提示，
+//! 用托盘气泡提醒用户；不弹授权窗口，也不阻止访问。
 //!
-//! 低内存约束：不引入 UI 框架，不常驻后台线程；窗口与菜单按需创建、用完销毁。
+//! 托盘进程保持纯原生 Win32、低内存；主窗口是独立进程（Slint），
+//! 按需启动、关闭即退出，框架占用的内存随进程释放。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod pipe;
+mod shared;
+
 use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, MessageBoxW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HCURSOR, HICON,
-    IDI_APPLICATION, MB_ICONINFORMATION, MB_OK, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW, MessageBoxW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
+    TrackPopupMenu, TranslateMessage, HCURSOR, HICON, IDI_APPLICATION, MB_ICONINFORMATION, MB_OK,
+    MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+    WS_OVERLAPPED,
 };
 
 const TRAY_ICON_ID: u32 = 1;
 const WM_TRAYICON: u32 = WM_APP + 1;
+const IDM_MAIN: usize = 999;
+const IDM_TIPS: usize = 1000;
 const IDM_ABOUT: usize = 1001;
 const IDM_EXIT: usize = 1002;
+const IDM_LOGS: usize = 1003;
+
+/// 资源管理器重启后系统广播的消息，收到后要重新加托盘图标。
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn wide(value: &str) -> Vec<u16> {
     std::ffi::OsStr::new(value).encode_wide().chain(once(0)).collect()
@@ -52,11 +65,51 @@ fn add_tray_icon(hwnd: HWND, icon: HICON) {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = WM_TRAYICON;
     data.hIcon = icon;
-    copy_wide(&mut data.szTip, "Filebell · 文件门铃");
+    copy_wide(&mut data.szTip, "Filebell · 运行中（仅提示，不拦截）");
 
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &data);
     }
+}
+
+fn show_balloon(hwnd: HWND, title: &str, text: &str) {
+    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = TRAY_ICON_ID;
+    data.uFlags = NIF_INFO;
+    data.Anonymous.uTimeout = 10_000;
+    data.dwInfoFlags = NIIF_INFO;
+    copy_wide(&mut data.szInfoTitle, title);
+    copy_wide(&mut data.szInfo, text);
+
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
+
+fn show_pending_alerts(hwnd: HWND) {
+    let alerts = pipe::take_alerts();
+    let Some(alert) = alerts.last() else {
+        return;
+    };
+
+    let process = alert
+        .process
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&alert.process);
+
+    let mut body = format!(
+        "{process}（PID {}）打开了\n{}\n时间：{}",
+        alert.pid, alert.file, alert.time
+    );
+    if alerts.len() > 1 {
+        body.push_str(&format!("\n另有 {} 条，详见日志", alerts.len() - 1));
+    }
+    body.push_str("\n仅提示，未阻止访问");
+
+    show_balloon(hwnd, "Filebell · 文件访问提示", &body);
 }
 
 fn remove_tray_icon(hwnd: HWND) {
@@ -72,9 +125,11 @@ fn remove_tray_icon(hwnd: HWND) {
 
 fn show_about(hwnd: HWND) {
     let text = wide(
-        "Filebell 0.1.0（M1）\r\n\r\n\
-         当前只做内核拦截：C:\\FileBellTest 下的文件打开会被直接拒绝。\r\n\
-         授权弹窗、规则和日志在 M2 / M3 提供。",
+        "Filebell 0.1.0（观察模式）\r\n\r\n\
+         当前只监控提示，不拦截任何文件访问。\r\n\
+         受保护目录中的文件被打开后，这里会弹出气泡，同时写入日志。\r\n\r\n\
+         运行方式：ETW 用户态采集，不加载驱动。\r\n\
+         日志位置：%ProgramData%\\Filebell\\logs",
     );
     let caption = wide("关于 Filebell");
 
@@ -88,15 +143,113 @@ fn show_about(hwnd: HWND) {
     }
 }
 
+fn show_tips(hwnd: HWND) {
+    let config = shared::config_path();
+    let logs = shared::logs_dir();
+    let text = wide(&format!(
+        "Filebell 常驻在托盘，只提示，不阻止任何访问。\r\n\r\n\
+         · 服务运行且文件命中保护目录时，这里会弹气泡\r\n\
+         · 每条提示同时写入日志\r\n\
+         · 右键图标：打开主窗口 / 使用提示 / 打开日志目录 / 退出\r\n\r\n\
+         主窗口关闭后托盘继续运行，不占用 UI 框架的内存。\r\n\r\n\
+         配置：{}\r\n\
+         日志：{}",
+        config.display(),
+        logs.display()
+    ));
+    let caption = wide("Filebell 使用提示");
+
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+pub(crate) fn open_log_dir(hwnd: HWND) {
+    let dir = shared::logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+
+    let operation = wide("open");
+    let path = wide(&dir.to_string_lossy());
+
+    unsafe {
+        ShellExecuteW(
+            Some(hwnd),
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// 打开主窗口：已有窗口就激活，没有就启动独立的 Slint 进程。
+fn launch_window() {
+    let title = wide("Filebell · 文件门铃");
+    let existing = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) };
+
+    if let Ok(existing) = existing {
+        unsafe {
+            let _ = ShowWindow(existing, SW_RESTORE);
+            let _ = SetForegroundWindow(existing);
+        }
+        return;
+    }
+
+    let Ok(current) = std::env::current_exe() else {
+        message_box("无法定位 Filebell 托盘程序路径。");
+        return;
+    };
+    let Some(dir) = current.parent() else {
+        message_box("无法定位 Filebell 托盘程序所在目录。");
+        return;
+    };
+
+    let exe = dir.join("filebell-window.exe");
+    if let Err(error) = std::process::Command::new(&exe).spawn() {
+        message_box(&format!(
+            "无法打开主窗口：{error}\r\n\r\n请确认 filebell-window.exe 与托盘程序在同一目录：\r\n{}",
+            exe.display()
+        ));
+    }
+}
+
+fn message_box(text: &str) {
+    let body = wide(text);
+    let caption = wide("Filebell");
+
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
 fn show_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
 
+        let main_window = wide("打开主窗口");
+        let tips = wide("使用提示");
+        let logs = wide("打开日志目录");
         let about = wide("关于 Filebell");
         let exit = wide("退出");
 
+        let _ = AppendMenuW(menu, MF_STRING, IDM_MAIN, PCWSTR(main_window.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, IDM_TIPS, PCWSTR(tips.as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_LOGS, PCWSTR(logs.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, IDM_ABOUT, PCWSTR(about.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, PCWSTR(exit.as_ptr()));
@@ -121,6 +274,9 @@ fn show_menu(hwnd: HWND) {
             IDM_EXIT => {
                 let _ = DestroyWindow(hwnd);
             }
+            IDM_MAIN => launch_window(),
+            IDM_TIPS => show_tips(hwnd),
+            IDM_LOGS => open_log_dir(hwnd),
             IDM_ABOUT => show_about(hwnd),
             _ => {}
         }
@@ -133,6 +289,15 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
+    if taskbar_created != 0 && message == taskbar_created {
+        // 资源管理器重启会清空托盘区，这里重新加图标保持常驻。
+        if let Ok(icon) = unsafe { LoadIconW(None, IDI_APPLICATION) } {
+            add_tray_icon(hwnd, icon);
+        }
+        return LRESULT(0);
+    }
+
     match message {
         WM_DESTROY => {
             remove_tray_icon(hwnd);
@@ -144,8 +309,12 @@ unsafe extern "system" fn window_proc(
             if event == WM_RBUTTONUP {
                 show_menu(hwnd);
             } else if event == WM_LBUTTONDBLCLK {
-                show_about(hwnd);
+                launch_window();
             }
+            LRESULT(0)
+        }
+        pipe::WM_FILEBELL_ALERT => {
+            show_pending_alerts(hwnd);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
@@ -157,6 +326,10 @@ fn run() -> windows::core::Result<()> {
     let icon = unsafe { LoadIconW(None, IDI_APPLICATION)? };
     let class_name = wide("FileBellTrayWindow");
     let window_title = wide("Filebell");
+
+    let taskbar_created = wide("TaskbarCreated");
+    let taskbar_id = unsafe { RegisterWindowMessageW(PCWSTR(taskbar_created.as_ptr())) };
+    TASKBAR_CREATED.store(taskbar_id, Ordering::Relaxed);
 
     let mut window_class: WNDCLASSW = unsafe { std::mem::zeroed() };
     window_class.lpfnWndProc = Some(window_proc);
@@ -189,6 +362,7 @@ fn run() -> windows::core::Result<()> {
     };
 
     add_tray_icon(hwnd, icon);
+    pipe::spawn(hwnd.0 as isize);
 
     let mut message: MSG = unsafe { std::mem::zeroed() };
     loop {

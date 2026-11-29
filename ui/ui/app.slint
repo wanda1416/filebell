@@ -1,0 +1,295 @@
+import { Button, ListView, TextEdit } from "std-widgets.slint";
+
+export struct HistoryRow {
+    time: string,
+    process: string,
+    file: string,
+}
+
+component NavButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    height: 38px;
+    border-radius: 8px;
+    background: active ? #e8f0fe : transparent;
+
+    Text {
+        text: root.label;
+        color: root.active ? #1a73e8 : #4b5563;
+        font-size: 14px;
+        font-weight: root.active ? 600 : 400;
+        x: 14px;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        clicked => { root.clicked() }
+    }
+}
+
+export component AppWindow inherits Window {
+    in-out property <string> status-text: "观察模式 · 仅提示，不拦截";
+    in-out property <string> channel-text: "提示通道：等待服务";
+    in-out property <string> protect-text: "保护目录：—";
+    in-out property <string> stats-text: "今天还没有提示记录";
+    in-out property <string> latest-text: "—";
+    in property <[HistoryRow]> history-rows;
+    in-out property <string> config-text;
+    in-out property <string> save-hint;
+    in-out property <int> page: 0;
+
+    callback save();
+    callback reload();
+    callback refresh();
+    callback open-logs();
+
+    title: "Filebell · 文件门铃";
+    width: 880px;
+    height: 580px;
+    background: #f3f4f6;
+    default-font-family: "Microsoft YaHei UI";
+
+    HorizontalLayout {
+        // 左侧导航
+        Rectangle {
+            width: 200px;
+            background: #ffffff;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+
+                Text {
+                    text: "Filebell";
+                    font-size: 22px;
+                    font-weight: 700;
+                    color: #111827;
+                }
+                Text {
+                    text: "文件门铃 · 仅提示";
+                    font-size: 12px;
+                    color: #9ca3af;
+                }
+                Rectangle { height: 16px; }
+
+                NavButton {
+                    label: "概览";
+                    active: root.page == 0;
+                    clicked => { root.page = 0; }
+                }
+                NavButton {
+                    label: "通知历史";
+                    active: root.page == 1;
+                    clicked => { root.page = 1; }
+                }
+                NavButton {
+                    label: "设置";
+                    active: root.page == 2;
+                    clicked => { root.page = 2; }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                Text {
+                    text: "关闭窗口后托盘继续运行，内存由系统回收";
+                    font-size: 11px;
+                    color: #9ca3af;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // 右侧内容
+        Rectangle {
+            background: #f3f4f6;
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                if root.page == 0 : VerticalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: "概览";
+                        font-size: 20px;
+                        font-weight: 600;
+                        color: #111827;
+                    }
+                    Text {
+                        text: root.status-text;
+                        font-size: 14px;
+                        color: #374151;
+                    }
+                    Text {
+                        text: root.channel-text;
+                        font-size: 13px;
+                        color: #6b7280;
+                    }
+
+                    Rectangle {
+                        background: #ffffff;
+                        border-radius: 10px;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 8px;
+
+                            Text {
+                                text: "保护目录";
+                                font-size: 12px;
+                                color: #9ca3af;
+                            }
+                            Text {
+                                text: root.protect-text;
+                                font-size: 14px;
+                                color: #111827;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        background: #ffffff;
+                        border-radius: 10px;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 8px;
+
+                            Text {
+                                text: root.stats-text;
+                                font-size: 13px;
+                                color: #6b7280;
+                            }
+                            Text {
+                                text: "最近一条";
+                                font-size: 12px;
+                                color: #9ca3af;
+                            }
+                            Text {
+                                text: root.latest-text;
+                                font-size: 14px;
+                                color: #111827;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                if root.page == 1 : VerticalLayout {
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        Text {
+                            text: "通知历史";
+                            font-size: 20px;
+                            font-weight: 600;
+                            color: #111827;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: "刷新";
+                            clicked => { root.refresh(); }
+                        }
+                        Button {
+                            text: "打开日志目录";
+                            clicked => { root.open-logs(); }
+                        }
+                    }
+
+                    Rectangle {
+                        background: #ffffff;
+                        border-radius: 10px;
+                        vertical-stretch: 1;
+
+                        ListView {
+                            for row[index] in root.history-rows : Rectangle {
+                                height: 52px;
+                                background: Math.mod(index, 2) == 0 ? transparent : #fafafa;
+
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    spacing: 12px;
+
+                                    Text {
+                                        text: row.time;
+                                        width: 150px;
+                                        font-size: 12px;
+                                        color: #6b7280;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: row.process;
+                                        width: 190px;
+                                        font-size: 13px;
+                                        color: #111827;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: row.file;
+                                        font-size: 13px;
+                                        color: #374151;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.page == 2 : VerticalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: "设置";
+                        font-size: 20px;
+                        font-weight: 600;
+                        color: #111827;
+                    }
+                    Text {
+                        text: "编辑 config.ini；保存后需重启 Filebell 服务生效。";
+                        font-size: 12px;
+                        color: #6b7280;
+                    }
+
+                    TextEdit {
+                        text <=> root.config-text;
+                        vertical-stretch: 1;
+                        font-size: 13px;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        Button {
+                            text: "保存";
+                            clicked => { root.save(); }
+                        }
+                        Button {
+                            text: "重新载入";
+                            clicked => { root.reload(); }
+                        }
+                        Text {
+                            text: root.save-hint;
+                            font-size: 12px;
+                            color: #059669;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+        }
+    }
+}
