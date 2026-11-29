@@ -264,6 +264,7 @@ impl DriverBridge {
         let mut packet: Box<KernelGetMessagePacket> =
             Box::new(unsafe { std::mem::zeroed() });
 
+        println!("[内核] 驱动决策工作线程已就绪（\\FileBellPort）");
         loop {
             let hr = unsafe {
                 FilterGetMessage(
@@ -274,7 +275,7 @@ impl DriverBridge {
                 )
             };
             if hr < 0 {
-                // 驱动卸载或端口断开
+                eprintln!("[内核] FilterGetMessage 退出：HRESULT=0x{:08X}", hr as u32);
                 break;
             }
 
@@ -282,6 +283,10 @@ impl DriverBridge {
             if req.header.version != FILEBELL_PROTOCOL_VERSION
                 || req.header.msg_type != FILEBELL_MSG_ACCESS_REQUEST
             {
+                eprintln!(
+                    "[内核] 忽略未知消息：version={} type={} size={}",
+                    req.header.version, req.header.msg_type, req.header.size
+                );
                 continue;
             }
 
@@ -345,13 +350,28 @@ impl DriverBridge {
                 },
             };
 
-            let _ = unsafe {
+            let reply_hr = unsafe {
                 FilterReplyMessage(
                     self.port,
                     (&reply as *const KernelReplyMessagePacket) as *const c_void,
                     std::mem::size_of::<KernelReplyMessagePacket>() as u32,
                 )
             };
+            println!(
+                "[内核] req={} pid={} action={} decision={}({}) actor={} file={} reply_hr=0x{:08X}",
+                req.request_id,
+                pid,
+                action,
+                decision_str,
+                source_str,
+                if actor.script_target.is_empty() {
+                    actor.exe_name.as_str()
+                } else {
+                    actor.script_target.as_str()
+                },
+                dos_path,
+                reply_hr as u32
+            );
 
             if source_str != "ignore" && source_str != "not_protected" {
                 let time = format_local_time();

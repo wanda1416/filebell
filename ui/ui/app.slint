@@ -123,9 +123,9 @@ component PolicyPill inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Filebell · 文件门铃";
-    preferred-width: 1060px;
+    preferred-width: 1120px;
     preferred-height: 700px;
-    min-width: 880px;
+    min-width: 960px;
     min-height: 580px;
     background: #f3f4f6;
     default-font-family: "Microsoft YaHei UI";
@@ -221,13 +221,10 @@ export component AppWindow inherits Window {
     callback open-logs-folder();
     callback save-settings();
 
-    // 主体界面
-    HorizontalLayout {
         // 左侧导航栏
         Rectangle {
-            width: 210px;
+            width: 190px;
             background: #ffffff;
-
             VerticalLayout {
                 padding: 18px;
                 spacing: 8px;
@@ -323,32 +320,37 @@ export component AppWindow inherits Window {
         Rectangle {
             background: #f3f4f6;
             horizontal-stretch: 1;
+            min-width: 0px;
+            clip: true;
 
             VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
+                padding: 16px;
+                spacing: 10px;
 
                 // 页面 0：受保护目录
                 if root.page == 0 : VerticalLayout {
-                    spacing: 12px;
+                    spacing: 10px;
                     vertical-stretch: 1;
 
                     HorizontalLayout {
-                        spacing: 10px;
+                        spacing: 8px;
 
                         VerticalLayout {
                             spacing: 2px;
                             horizontal-stretch: 1;
+                            min-width: 0px;
                             Text {
                                 text: "受保护目录与访问策略";
-                                font-size: 19px;
+                                font-size: 18px;
                                 font-weight: 600;
                                 color: #111827;
+                                overflow: elide;
                             }
                             Text {
-                                text: "列表仅做清晰只读展示；点击添加或编辑在独立二级弹层中修改，自动识别 Python 等脚本真实执行者。";
+                                text: "列表只读展示，点击添加或编辑在二级弹层中修改，自动识别 Python 等脚本真实执行者。";
                                 font-size: 12px;
                                 color: #6b7280;
+                                overflow: elide;
                             }
                         }
 
@@ -386,12 +388,12 @@ export component AppWindow inherits Window {
 
                     // 双栏：左目录列表 + 右目录详情
                     HorizontalLayout {
-                        spacing: 14px;
+                        spacing: 12px;
                         vertical-stretch: 1;
 
                         // 左栏：目录只读卡片列表
                         Rectangle {
-                            width: 310px;
+                            width: 280px;
                             background: transparent;
 
                             ListView {
@@ -464,18 +466,19 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                        }
 
                         // 右栏：选中目录详情面板
                         Rectangle {
                             horizontal-stretch: 1;
+                            min-width: 0px;
+                            clip: true;
                             background: #ffffff;
                             border-radius: 10px;
                             border-width: 1px;
                             border-color: #e5e7eb;
 
                             VerticalLayout {
-                                padding: 16px;
+                                padding: 14px;
                                 spacing: 10px;
 
                                 // 目录头部（只读 + 编辑目录按钮）
@@ -484,6 +487,7 @@ export component AppWindow inherits Window {
                                     VerticalLayout {
                                         spacing: 2px;
                                         horizontal-stretch: 1;
+                                        min-width: 0px;
                                         Text {
                                             text: root.selected-dir-path;
                                             font-size: 14px;
@@ -495,6 +499,7 @@ export component AppWindow inherits Window {
                                             text: root.selected-dir-note != "" ? root.selected-dir-note : "未填写目录备注";
                                             font-size: 11px;
                                             color: #6b7280;
+                                            overflow: elide;
                                         }
                                     }
                                     PolicyPill {
