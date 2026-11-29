@@ -7,7 +7,12 @@ use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
+use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
 const PIPE_NAME: &str = r"\\.\pipe\filebell-alerts";
+const CONTROL_PIPE_NAME: &str = r"\\.\pipe\filebell-control";
 const ERROR_PIPE_BUSY: u32 = 231;
 
 #[link(name = "kernel32")]
@@ -46,9 +51,100 @@ pub fn service_running() -> bool {
     if unsafe { WaitNamedPipeW(name.as_ptr(), 0) } != 0 {
         return true;
     }
-
     // 实例被托盘占用时 WaitNamedPipe 立即返回 ERROR_PIPE_BUSY，同样说明服务在运行。
+    if (unsafe { GetLastError() }) == ERROR_PIPE_BUSY {
+        return true;
+    }
+
+    let ctrl: Vec<u16> = std::ffi::OsStr::new(CONTROL_PIPE_NAME)
+        .encode_wide()
+        .chain(once(0))
+        .collect();
+    if unsafe { WaitNamedPipeW(ctrl.as_ptr(), 0) } != 0 {
+        return true;
+    }
     (unsafe { GetLastError() }) == ERROR_PIPE_BUSY
+}
+
+/// 定位 `filebell-service.exe`：优先同目录（如 `dist\`），其次兼容开发目录 `service\target\release\`。
+pub fn locate_service_exe() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let dir = current.parent()?;
+    let sibling = dir.join("filebell-service.exe");
+    if sibling.exists() {
+        return Some(sibling);
+    }
+    // 兼容从 ui\target\release\ 直接运行
+    let dev_release = dir
+        .parent()?
+        .parent()?
+        .parent()?
+        .join("service")
+        .join("target")
+        .join("release")
+        .join("filebell-service.exe");
+    if dev_release.exists() {
+        return Some(dev_release);
+    }
+    let dev_debug = dir
+        .parent()?
+        .parent()?
+        .parent()?
+        .join("service")
+        .join("target")
+        .join("debug")
+        .join("filebell-service.exe");
+    if dev_debug.exists() {
+        return Some(dev_debug);
+    }
+    None
+}
+
+/// 若后台服务尚未运行，通过 UAC 提权以无黑框 `--background` 模式一步拉起服务。
+/// 返回 `Ok(true)` 表示已在运行，`Ok(false)` 表示已触发启动请求。
+pub fn ensure_service_running() -> Result<bool, String> {
+    if service_running() {
+        return Ok(true);
+    }
+    let Some(exe) = locate_service_exe() else {
+        return Err("未找到 filebell-service.exe，请先运行 build.ps1 或将其放在同目录".to_string());
+    };
+    let dir = exe
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let op: Vec<u16> = std::ffi::OsStr::new("runas")
+        .encode_wide()
+        .chain(once(0))
+        .collect();
+    let file: Vec<u16> = std::ffi::OsStr::new(&exe)
+        .encode_wide()
+        .chain(once(0))
+        .collect();
+    let params: Vec<u16> = std::ffi::OsStr::new("--background")
+        .encode_wide()
+        .chain(once(0))
+        .collect();
+    let workdir: Vec<u16> = std::ffi::OsStr::new(&dir)
+        .encode_wide()
+        .chain(once(0))
+        .collect();
+
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR(workdir.as_ptr()),
+            SW_HIDE,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        return Err("已取消或未能启动后台服务（需要管理员权限以启用 ETW 采集）".to_string());
+    }
+    Ok(false)
 }
 
 pub fn default_config_text() -> String {

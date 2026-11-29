@@ -23,4 +23,5 @@ driver/Release/
 *.db-shm
 *.tmp
 build/
+dist/
 out/

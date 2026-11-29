@@ -36,10 +36,33 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const TRAY_ICON_ID: u32 = 1;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const IDM_MAIN: usize = 999;
+const TRAY_MUTEX_NAME: &str = "Local\\FileBellTraySingleInstance";
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(
+        attributes: *mut std::ffi::c_void,
+        initial_owner: i32,
+        name: *const u16,
+    ) -> isize;
+    fn GetLastError() -> u32;
+}
+
+/// 确保托盘程序只运行一个实例，避免出现多个托盘图标或争抢单实例管道。
+fn acquire_single_instance() -> bool {
+    let name = wide(TRAY_MUTEX_NAME);
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    if handle == 0 {
+        return true;
+    }
+    (unsafe { GetLastError() }) != ERROR_ALREADY_EXISTS
+}
 const IDM_TIPS: usize = 1000;
 const IDM_ABOUT: usize = 1001;
 const IDM_EXIT: usize = 1002;
 const IDM_LOGS: usize = 1003;
+const IDM_START_SERVICE: usize = 1004;
 
 /// 资源管理器重启后系统广播的消息，收到后要重新加托盘图标。
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -240,12 +263,21 @@ fn show_menu(hwnd: HWND) {
         };
 
         let main_window = wide("打开主窗口");
+        let start_service = wide("启动后台服务");
         let tips = wide("使用提示");
         let logs = wide("打开日志目录");
         let about = wide("关于 Filebell");
         let exit = wide("退出");
 
         let _ = AppendMenuW(menu, MF_STRING, IDM_MAIN, PCWSTR(main_window.as_ptr()));
+        if !shared::service_running() {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                IDM_START_SERVICE,
+                PCWSTR(start_service.as_ptr()),
+            );
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, IDM_TIPS, PCWSTR(tips.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, IDM_LOGS, PCWSTR(logs.as_ptr()));
@@ -275,6 +307,11 @@ fn show_menu(hwnd: HWND) {
                 let _ = DestroyWindow(hwnd);
             }
             IDM_MAIN => launch_window(),
+            IDM_START_SERVICE => {
+                if let Err(err) = shared::ensure_service_running() {
+                    message_box(&err);
+                }
+            }
             IDM_TIPS => show_tips(hwnd),
             IDM_LOGS => open_log_dir(hwnd),
             IDM_ABOUT => show_about(hwnd),
@@ -363,7 +400,8 @@ fn run() -> windows::core::Result<()> {
 
     add_tray_icon(hwnd, icon);
     pipe::spawn(hwnd.0 as isize);
-
+    // 一步启动：若后台服务未运行，自动触发一次 UAC 无黑框拉起。
+    let _ = shared::ensure_service_running();
     let mut message: MSG = unsafe { std::mem::zeroed() };
     loop {
         let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
@@ -380,6 +418,9 @@ fn run() -> windows::core::Result<()> {
 }
 
 fn main() {
+    if !acquire_single_instance() {
+        return;
+    }
     if let Err(error) = run() {
         let text = wide(&format!("Filebell 启动失败：{error}"));
         let caption = wide("Filebell");

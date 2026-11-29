@@ -1,100 +1,816 @@
 //! 前台主窗口（Slint）。
 //!
-//! 独立进程：托盘按需启动，关闭窗口即退出进程，Slint 运行时占用的内存全部交还系统。
-//! 托盘常驻进程不加载 Slint。
+//! 独立进程：由原生 Win32 托盘按需启动，关闭窗口即退出进程，界面框架内存全部归还系统。
+//! 通过 `\\.\pipe\filebell-control` 与后台服务通信，所有配置与规则变更即时热生效。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[path = "../control.rs"]
+mod control;
 #[path = "../shared.rs"]
 mod shared;
 
 slint::include_modules!();
 
-use slint::{ModelRc, VecModel};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use slint::{ModelRc, SharedString, VecModel};
+
+use control::{ActorRule, AuditEvent, GlobalSettings, ProtectedDir};
+
+#[derive(Default)]
+struct AppState {
+    dirs: Vec<ProtectedDir>,
+    selected_dir_id: Option<i64>,
+    dir_rules: Vec<ActorRule>,
+    dir_audits: Vec<AuditEvent>,
+    audits: Vec<AuditEvent>,
+    selected_audit_id: Option<i64>,
+    editing_dir_id: Option<i64>,
+    editing_rule_id: Option<i64>,
+    editing_rule_chain: String,
+    settings: Option<GlobalSettings>,
+}
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
+    let state = Rc::new(RefCell::new(AppState::default()));
 
-    refresh(&ui);
-    ui.set_config_text(shared::read_config().into());
-
-    let weak = ui.as_weak();
-    ui.on_refresh(move || {
-        if let Some(ui) = weak.upgrade() {
-            refresh(&ui);
-        }
-    });
-
-    let weak = ui.as_weak();
-    ui.on_reload(move || {
-        if let Some(ui) = weak.upgrade() {
-            ui.set_config_text(shared::read_config().into());
-            ui.set_save_hint("".into());
-        }
-    });
-
-    let weak = ui.as_weak();
-    ui.on_save(move || {
-        if let Some(ui) = weak.upgrade() {
-            let text = ui.get_config_text().to_string();
-            if let Some(parent) = shared::config_path().parent() {
-                let _ = std::fs::create_dir_all(parent);
+    // 刷新全部
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_refresh_all(move || {
+            if let Some(ui) = weak.upgrade() {
+                reload_all(&ui, &st);
             }
-            match std::fs::write(shared::config_path(), text) {
-                Ok(()) => ui.set_save_hint("已保存，重启服务后生效".into()),
-                Err(error) => ui.set_save_hint(format!("保存失败：{error}").into()),
-            }
-        }
-    });
+        });
+    }
 
-    ui.on_open_logs(|| {
+    // 一键启动后台服务
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_start_service(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            match shared::ensure_service_running() {
+                Ok(true) => {
+                    reload_all(&ui, &st);
+                    set_toast(&ui, "后台服务已在线", false);
+                }
+                Ok(false) => {
+                    std::thread::sleep(std::time::Duration::from_millis(900));
+                    reload_all(&ui, &st);
+                }
+                Err(e) => set_toast(&ui, &e, true),
+            }
+        });
+    }
+
+    // 选中目录
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_select_dir(move |dir_id| {
+            if let Some(ui) = weak.upgrade() {
+                st.borrow_mut().selected_dir_id = Some(dir_id as i64);
+                refresh_selected_dir(&ui, &st);
+                render_dir_list(&ui, &st);
+            }
+        });
+    }
+
+    // 启停目录开关
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_toggle_dir_enabled(move |dir_id, enabled| {
+            let Some(ui) = weak.upgrade() else { return };
+            let target = st
+                .borrow()
+                .dirs
+                .iter()
+                .find(|d| d.id == dir_id as i64)
+                .cloned();
+            if let Some(dir) = target {
+                match control::update_dir(dir.id, &dir.path, &dir.mode, enabled, &dir.note) {
+                    Ok(()) => {
+                        set_toast(
+                            &ui,
+                            &format!(
+                                "{}目录保护并热生效：{}",
+                                if enabled { "已启用" } else { "已暂停" },
+                                dir.path
+                            ),
+                            false,
+                        );
+                        reload_all(&ui, &st);
+                    }
+                    Err(e) => set_toast(&ui, &e, true),
+                }
+            }
+        });
+    }
+
+    // 二级弹层：添加目录
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_open_add_dir_modal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            st.borrow_mut().editing_dir_id = None;
+            ui.set_dir_modal_title("添加受保护文件夹".into());
+            ui.set_dir_modal_path("".into());
+            ui.set_dir_modal_note("".into());
+            ui.set_dir_modal_mode_index(0);
+            ui.set_dir_modal_open(true);
+        });
+    }
+
+    // 二级弹层：编辑目录
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_open_edit_dir_modal(move |dir_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let target = st
+                .borrow()
+                .dirs
+                .iter()
+                .find(|d| d.id == dir_id as i64)
+                .cloned();
+            if let Some(dir) = target {
+                st.borrow_mut().editing_dir_id = Some(dir.id);
+                ui.set_dir_modal_title("编辑受保护目录".into());
+                ui.set_dir_modal_path(dir.path.into());
+                ui.set_dir_modal_note(dir.note.into());
+                ui.set_dir_modal_mode_index(if dir.mode == "protect" { 1 } else { 0 });
+                ui.set_dir_modal_open(true);
+            }
+        });
+    }
+
+    // 原生文件夹选择对话框
+    {
+        let weak = ui.as_weak();
+        ui.on_pick_folder_for_modal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(folder) = control::pick_folder() {
+                ui.set_dir_modal_path(folder.into());
+            }
+        });
+    }
+
+    // 提交目录二级弹层
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_submit_dir_modal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let path = ui.get_dir_modal_path().to_string();
+            let note = ui.get_dir_modal_note().to_string();
+            let mode = if ui.get_dir_modal_mode_index() == 1 {
+                "protect"
+            } else {
+                "observe"
+            };
+            let edit_id = st.borrow().editing_dir_id;
+
+            let result = if let Some(id) = edit_id {
+                let enabled = st
+                    .borrow()
+                    .dirs
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.enabled)
+                    .unwrap_or(true);
+                control::update_dir(id, &path, mode, enabled, &note)
+            } else {
+                control::add_dir(&path, mode, &note).map(|created| {
+                    st.borrow_mut().selected_dir_id = Some(created.id);
+                })
+            };
+
+            match result {
+                Ok(()) => {
+                    ui.set_dir_modal_open(false);
+                    set_toast(&ui, "目录配置已保存并热生效", false);
+                    reload_all(&ui, &st);
+                }
+                Err(e) => set_toast(&ui, &e, true),
+            }
+        });
+    }
+
+    // 删除目录
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_delete_dir(move |dir_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            match control::delete_dir(dir_id as i64) {
+                Ok(()) => {
+                    if st.borrow().selected_dir_id == Some(dir_id as i64) {
+                        st.borrow_mut().selected_dir_id = None;
+                    }
+                    set_toast(&ui, "已移除受保护目录并热生效", false);
+                    reload_all(&ui, &st);
+                }
+                Err(e) => set_toast(&ui, &e, true),
+            }
+        });
+    }
+
+    // 二级弹层：添加规则
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_open_add_rule_modal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            {
+                let mut guard = st.borrow_mut();
+                guard.editing_rule_id = None;
+                guard.editing_rule_chain.clear();
+            }
+            ui.set_rule_modal_title("添加应用 / 脚本权限规则".into());
+            ui.set_rule_modal_type_index(0);
+            ui.set_rule_modal_exe("C:\\Python312\\python.exe".into());
+            ui.set_rule_modal_script("".into());
+            ui.set_rule_modal_read_index(0);
+            ui.set_rule_modal_write_index(2);
+            ui.set_rule_modal_note("".into());
+            ui.set_rule_modal_open(true);
+        });
+    }
+
+    // 二级弹层：编辑规则
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_open_edit_rule_modal(move |rule_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let target = st
+                .borrow()
+                .dir_rules
+                .iter()
+                .find(|r| r.id == rule_id as i64)
+                .cloned();
+            if let Some(rule) = target {
+                {
+                    let mut guard = st.borrow_mut();
+                    guard.editing_rule_id = Some(rule.id);
+                    guard.editing_rule_chain = rule.chain_hint.clone();
+                }
+                ui.set_rule_modal_title("编辑应用 / 脚本权限规则".into());
+                ui.set_rule_modal_type_index(actor_type_to_index(&rule.actor_type));
+                ui.set_rule_modal_exe(rule.exe_path.into());
+                ui.set_rule_modal_script(rule.script_path.into());
+                ui.set_rule_modal_read_index(policy_to_index(&rule.read_policy));
+                ui.set_rule_modal_write_index(policy_to_index(&rule.write_policy));
+                ui.set_rule_modal_note(rule.note.into());
+                ui.set_rule_modal_open(true);
+            }
+        });
+    }
+
+    // 二级弹层：从目录行为日志预填添加规则
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_open_rule_from_audit(move |ev_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let target = st
+                .borrow()
+                .dir_audits
+                .iter()
+                .find(|e| e.id == ev_id as i64)
+                .cloned();
+            if let Some(ev) = target {
+                {
+                    let mut guard = st.borrow_mut();
+                    guard.editing_rule_id = None;
+                    guard.editing_rule_chain = ev.ancestor_chain.join(" → ");
+                }
+                ui.set_rule_modal_title("从行为记录添加主体规则".into());
+                ui.set_rule_modal_type_index(actor_type_to_index(&ev.actor_type));
+                ui.set_rule_modal_exe(ev.exe_path.into());
+                ui.set_rule_modal_script(ev.script_target.into());
+                ui.set_rule_modal_read_index(if ev.actor_type == "inline" { 1 } else { 0 });
+                ui.set_rule_modal_write_index(2);
+                ui.set_rule_modal_note("".into());
+                ui.set_rule_modal_open(true);
+            }
+        });
+    }
+
+    // 提交规则二级弹层
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_submit_rule_modal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let (dir_id, rule_id, chain_hint) = {
+                let g = st.borrow();
+                (g.selected_dir_id, g.editing_rule_id, g.editing_rule_chain.clone())
+            };
+            let Some(dir_id) = dir_id else {
+                set_toast(&ui, "请先选择一个受保护目录", true);
+                return;
+            };
+
+            let actor_type = index_to_actor_type(ui.get_rule_modal_type_index());
+            let exe_path = ui.get_rule_modal_exe().to_string();
+            let script_path = ui.get_rule_modal_script().to_string();
+            let read_policy = index_to_policy(ui.get_rule_modal_read_index());
+            let write_policy = index_to_policy(ui.get_rule_modal_write_index());
+            let note = ui.get_rule_modal_note().to_string();
+
+            match control::upsert_rule(
+                rule_id,
+                dir_id,
+                actor_type,
+                &exe_path,
+                &script_path,
+                &chain_hint,
+                read_policy,
+                write_policy,
+                &note,
+            ) {
+                Ok(()) => {
+                    ui.set_rule_modal_open(false);
+                    ui.set_dir_detail_tab(0);
+                    set_toast(&ui, "主体规则已写入 SQLite 并热生效", false);
+                    reload_all(&ui, &st);
+                }
+                Err(e) => set_toast(&ui, &e, true),
+            }
+        });
+    }
+
+    // 删除规则
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_delete_rule(move |rule_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            match control::delete_rule(rule_id as i64) {
+                Ok(()) => {
+                    set_toast(&ui, "主体规则已删除并热生效", false);
+                    reload_all(&ui, &st);
+                }
+                Err(e) => set_toast(&ui, &e, true),
+            }
+        });
+    }
+
+    // 审计筛选
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_apply_audit_filters(move || {
+            if let Some(ui) = weak.upgrade() {
+                refresh_audits(&ui, &st);
+            }
+        });
+    }
+
+    // 选中审计行展开调用链与命令行详情
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_select_audit_row(move |ev_id| {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = st.borrow_mut();
+                guard.selected_audit_id = if guard.selected_audit_id == Some(ev_id as i64) {
+                    None
+                } else {
+                    Some(ev_id as i64)
+                };
+                drop(guard);
+                render_audit_rows(&ui, &st);
+            }
+        });
+    }
+
+    // 导出 CSV
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_export_audit_csv(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let (dir_id, action, decision, query) = read_audit_filters(&ui, &st);
+            match control::export_audits_csv(dir_id, action, decision, &query) {
+                Ok(csv) => {
+                    let dir = shared::logs_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = dir.join("filebell-audit-export.csv");
+                    match std::fs::write(&path, csv) {
+                        Ok(()) => {
+                            set_toast(&ui, &format!("已导出 CSV：{}", path.display()), false)
+                        }
+                        Err(e) => set_toast(&ui, &format!("写入导出文件失败：{e}"), true),
+                    }
+                }
+                Err(e) => set_toast(&ui, &e, true),
+            }
+        });
+    }
+
+    // 打开日志目录
+    ui.on_open_logs_folder(|| {
         let _ = shared::open_log_dir();
     });
+
+    // 保存全局设置
+    {
+        let weak = ui.as_weak();
+        let st = Rc::clone(&state);
+        ui.on_save_settings(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let interpreters: Vec<String> = ui
+                .get_set_interpreters()
+                .split(',')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let ignore_processes: Vec<String> = ui
+                .get_set_ignore_processes()
+                .split(',')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let retention_days = ui
+                .get_set_retention_days()
+                .trim()
+                .parse::<i64>()
+                .unwrap_or(30);
+            let max_db_mb = ui.get_set_max_db_mb().trim().parse::<i64>().unwrap_or(100);
+            let block_inline_always = ui.get_set_block_inline_always();
+
+            let settings = GlobalSettings {
+                interpreters,
+                ignore_processes,
+                retention_days,
+                max_db_mb,
+                block_inline_always,
+            };
+            match control::update_settings(&settings) {
+                Ok(()) => {
+                    st.borrow_mut().settings = Some(settings);
+                    set_toast(&ui, "全局设置已保存并热生效", false);
+                }
+                Err(e) => set_toast(&ui, &e, true),
+            }
+        });
+    }
 
     ui.run()
 }
 
-fn refresh(ui: &AppWindow) {
-    let running = shared::service_running();
-    ui.set_status_text("观察模式 · 仅提示，不拦截".into());
-    ui.set_channel_text(
-        if running {
-            "提示通道：服务在运行"
-        } else {
-            "提示通道：未连接（请以管理员启动 filebell-service.exe）"
-        }
-        .into(),
-    );
+fn reload_all(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
+    match control::list_dirs() {
+        Ok(dirs) => {
+            ui.set_service_online(true);
+            {
+                let mut g = state.borrow_mut();
+                g.dirs = dirs;
+                if g.selected_dir_id.is_none()
+                    || !g.dirs.iter().any(|d| Some(d.id) == g.selected_dir_id)
+                {
+                    g.selected_dir_id = g.dirs.first().map(|d| d.id);
+                }
+            }
 
-    let dirs = shared::protected_dirs();
-    ui.set_protect_text(
-        if dirs.is_empty() {
-            "未配置（默认 C:\\FileBellTest）".to_string()
-        } else {
-            dirs.join("\n")
-        }
-        .into(),
-    );
+            // 更新审计页目录筛选下拉
+            let mut opts: Vec<SharedString> = vec!["全部受保护目录".into()];
+            for d in &state.borrow().dirs {
+                opts.push(d.path.clone().into());
+            }
+            ui.set_filter_dir_options(ModelRc::new(VecModel::from(opts)));
 
-    let (file, count, latest) = shared::summary();
-    match file {
-        Some(name) => {
-            ui.set_stats_text(format!("今日提示：{count} 条（{name}）").into());
-            ui.set_latest_text(latest.into());
+            render_dir_list(ui, state);
+            refresh_selected_dir(ui, state);
+            refresh_audits(ui, state);
+            refresh_overview(ui);
+            refresh_settings(ui, state);
         }
-        None => {
-            ui.set_stats_text("今天还没有提示记录".into());
-            ui.set_latest_text("—".into());
+        Err(err) => {
+            ui.set_service_online(false);
+            set_toast(ui, &err, true);
         }
     }
+}
 
-    let rows: Vec<HistoryRow> = shared::read_history(300)
-        .into_iter()
-        .map(|row| HistoryRow {
-            time: row.time.into(),
-            process: row.process.into(),
-            file: row.file.into(),
+fn render_dir_list(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
+    let g = state.borrow();
+    ui.set_dir_count_badge(g.dirs.len().to_string().into());
+    let items: Vec<DirItem> = g
+        .dirs
+        .iter()
+        .map(|d| DirItem {
+            id: d.id as i32,
+            name: shared::basename(&d.path).to_string().into(),
+            path: d.path.clone().into(),
+            mode_label: if d.mode == "protect" {
+                "审批拦截".into()
+            } else {
+                "仅观察".into()
+            },
+            is_protect: d.mode == "protect",
+            enabled: d.enabled,
+            note: d.note.clone().into(),
+            stats: format!("{} 条规则 · 今日 {} 次命中", d.rule_count, d.today_hits).into(),
+            selected: Some(d.id) == g.selected_dir_id,
         })
         .collect();
-    ui.set_history_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_dirs(ModelRc::new(VecModel::from(items)));
+}
+
+fn refresh_selected_dir(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
+    let selected = {
+        let g = state.borrow();
+        g.selected_dir_id
+            .and_then(|id| g.dirs.iter().find(|d| d.id == id).cloned())
+    };
+
+    let Some(dir) = selected else {
+        ui.set_selected_dir_id(-1);
+        ui.set_selected_dir_path("尚未选择受保护目录".into());
+        ui.set_selected_dir_note("".into());
+        ui.set_dir_rules(ModelRc::new(VecModel::from(Vec::<RuleItem>::new())));
+        ui.set_dir_audits(ModelRc::new(VecModel::from(Vec::<AuditItem>::new())));
+        return;
+    };
+
+    ui.set_selected_dir_id(dir.id as i32);
+    ui.set_selected_dir_path(dir.path.clone().into());
+    ui.set_selected_dir_note(dir.note.clone().into());
+    ui.set_selected_dir_is_protect(dir.mode == "protect");
+    ui.set_selected_dir_mode_label(
+        if dir.mode == "protect" {
+            "目录策略：审批拦截（内核）"
+        } else {
+            "目录策略：仅观察提示"
+        }
+        .into(),
+    );
+
+    if let Ok(rules) = control::list_rules(dir.id) {
+        let items: Vec<RuleItem> = rules
+            .iter()
+            .map(|r| RuleItem {
+                id: r.id as i32,
+                actor_tag: actor_type_label(&r.actor_type).into(),
+                is_script: r.actor_type == "script" || r.actor_type == "module",
+                is_inline: r.actor_type == "inline",
+                title: r.exe_name.clone().into(),
+                script_text: r.script_path.clone().into(),
+                chain_text: r.chain_hint.clone().into(),
+                read_label: format!("读取：{}", policy_label(&r.read_policy)).into(),
+                read_tone: policy_tone(&r.read_policy),
+                write_label: format!("写入/删：{}", policy_label(&r.write_policy)).into(),
+                write_tone: policy_tone(&r.write_policy),
+            })
+            .collect();
+        state.borrow_mut().dir_rules = rules;
+        ui.set_dir_rules(ModelRc::new(VecModel::from(items)));
+    }
+
+    if let Ok(events) = control::query_audits(Some(dir.id), "all", "all", "", 100) {
+        let items: Vec<AuditItem> = events.iter().map(|e| to_audit_item(e, false)).collect();
+        state.borrow_mut().dir_audits = events;
+        ui.set_dir_audits(ModelRc::new(VecModel::from(items)));
+    }
+}
+
+fn read_audit_filters(
+    ui: &AppWindow,
+    state: &Rc<RefCell<AppState>>,
+) -> (Option<i64>, &'static str, &'static str, String) {
+    let dir_idx = ui.get_filter_dir_index();
+    let dir_id = if dir_idx > 0 {
+        state
+            .borrow()
+            .dirs
+            .get((dir_idx - 1) as usize)
+            .map(|d| d.id)
+    } else {
+        None
+    };
+    let action = match ui.get_filter_action_index() {
+        1 => "read",
+        2 => "write",
+        3 => "delete",
+        _ => "all",
+    };
+    let decision = match ui.get_filter_decision_index() {
+        1 => "observed",
+        2 => "allowed",
+        3 => "denied",
+        _ => "all",
+    };
+    let query = ui.get_filter_query().to_string();
+    (dir_id, action, decision, query)
+}
+
+fn refresh_audits(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
+    let (dir_id, action, decision, query) = read_audit_filters(ui, state);
+    if let Ok(events) = control::query_audits(dir_id, action, decision, &query, 300) {
+        ui.set_audit_count_badge(events.len().to_string().into());
+        state.borrow_mut().audits = events;
+        render_audit_rows(ui, state);
+    }
+}
+
+fn render_audit_rows(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
+    let g = state.borrow();
+    let rows: Vec<AuditItem> = g
+        .audits
+        .iter()
+        .map(|e| to_audit_item(e, Some(e.id) == g.selected_audit_id))
+        .collect();
+    ui.set_audit_rows(ModelRc::new(VecModel::from(rows)));
+
+    // 聚合视图
+    let mut grouped: BTreeMap<(String, String, String), (i64, usize, String)> = BTreeMap::new();
+    for ev in &g.audits {
+        let key = (
+            ev.actor_type.clone(),
+            ev.exe_name.clone(),
+            ev.script_target.clone(),
+        );
+        let entry = grouped.entry(key).or_insert((0, 0, ev.ts.clone()));
+        entry.0 += ev.hit_count;
+        entry.1 += 1;
+    }
+    let agg: Vec<AggregateItem> = grouped
+        .into_iter()
+        .map(|((atype, exe, script), (hits, count, latest))| AggregateItem {
+            actor_tag: actor_type_label(&atype).into(),
+            actor_title: exe.into(),
+            script_text: script.into(),
+            summary: format!("命中记录 {count} 条 · 最近 {latest}").into(),
+            hits_text: format!("累计 {hits} 次").into(),
+        })
+        .collect();
+    ui.set_aggregate_rows(ModelRc::new(VecModel::from(agg)));
+
+    if let Some(ev) = g
+        .selected_audit_id
+        .and_then(|id| g.audits.iter().find(|e| e.id == id))
+    {
+        ui.set_has_audit_detail(true);
+        ui.set_detail_pid(format!("PID {}", ev.pid).into());
+        ui.set_detail_chain(
+            if ev.ancestor_chain.is_empty() {
+                ev.exe_path.clone()
+            } else {
+                ev.ancestor_chain.join(" → ")
+            }
+            .into(),
+        );
+        ui.set_detail_cmdline(
+            if ev.command_line.is_empty() {
+                "（未采集到命令行）".to_string()
+            } else {
+                ev.command_line.clone()
+            }
+            .into(),
+        );
+        ui.set_detail_access(format!("CreateOptions=0x{:X}", ev.create_options).into());
+    } else {
+        ui.set_has_audit_detail(false);
+    }
+}
+
+fn refresh_overview(ui: &AppWindow) {
+    if let Ok(ov) = control::get_overview() {
+        ui.set_ov_mode(
+            if ov.mode == "protect" {
+                "PROTECT 内核拦截"
+            } else {
+                "OBSERVE 观察提示"
+            }
+            .into(),
+        );
+        ui.set_ov_dirs(format!("{} / {}", ov.enabled_dirs, ov.total_dirs).into());
+        ui.set_ov_today_hits(ov.today_hits.to_string().into());
+        ui.set_ov_today_date(ov.today_date.into());
+        ui.set_ov_high_risk(ov.high_risk_count.to_string().into());
+        let recent: Vec<AuditItem> = ov.recent.iter().map(|e| to_audit_item(e, false)).collect();
+        ui.set_ov_recent(ModelRc::new(VecModel::from(recent)));
+    }
+}
+
+fn refresh_settings(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
+    if let Ok(settings) = control::get_settings() {
+        ui.set_set_interpreters(settings.interpreters.join(", ").into());
+        ui.set_set_ignore_processes(settings.ignore_processes.join(", ").into());
+        ui.set_set_retention_days(settings.retention_days.to_string().into());
+        ui.set_set_max_db_mb(settings.max_db_mb.to_string().into());
+        ui.set_set_block_inline_always(settings.block_inline_always);
+        state.borrow_mut().settings = Some(settings);
+    }
+}
+
+fn to_audit_item(e: &AuditEvent, selected: bool) -> AuditItem {
+    let decision_tone = match e.decision.as_str() {
+        "allowed" => 1,
+        "denied" => 2,
+        _ => 0,
+    };
+    let decision_label = match e.decision.as_str() {
+        "allowed" => "已放行",
+        "denied" => "已拦截",
+        _ => "仅提示",
+    };
+    let action_label = match e.action.as_str() {
+        "write" => "写入",
+        "delete" => "删除",
+        _ => "读取",
+    };
+    AuditItem {
+        id: e.id as i32,
+        time: e.ts.clone().into(),
+        actor_tag: actor_type_label(&e.actor_type).into(),
+        actor_title: e.exe_name.clone().into(),
+        script_text: e.script_target.clone().into(),
+        action_label: action_label.into(),
+        decision_label: decision_label.into(),
+        decision_tone,
+        file: e.file_path.clone().into(),
+        chain: e.ancestor_chain.join(" → ").into(),
+        cmdline: e.command_line.clone().into(),
+        pid_text: e.pid.to_string().into(),
+        access_text: format!("0x{:X}", e.create_options).into(),
+        hit_text: format!("×{}", e.hit_count).into(),
+        selected,
+    }
+}
+
+fn actor_type_label(t: &str) -> &'static str {
+    match t {
+        "script" => "脚本主体",
+        "module" => "模块主体",
+        "inline" => "内联脚本",
+        _ => "独立程序",
+    }
+}
+
+fn actor_type_to_index(t: &str) -> i32 {
+    match t {
+        "script" => 0,
+        "exe" => 1,
+        "module" => 2,
+        "inline" => 3,
+        _ => 1,
+    }
+}
+
+fn index_to_actor_type(i: i32) -> &'static str {
+    match i {
+        0 => "script",
+        2 => "module",
+        3 => "inline",
+        _ => "exe",
+    }
+}
+
+fn policy_to_index(p: &str) -> i32 {
+    match p {
+        "allow" => 0,
+        "deny" => 2,
+        _ => 1,
+    }
+}
+
+fn index_to_policy(i: i32) -> &'static str {
+    match i {
+        0 => "allow",
+        2 => "deny",
+        _ => "ask",
+    }
+}
+
+fn policy_label(p: &str) -> &'static str {
+    match p {
+        "allow" => "静默放行",
+        "deny" => "禁止（内核生效）",
+        _ => "提示告警",
+    }
+}
+
+fn policy_tone(p: &str) -> i32 {
+    match p {
+        "allow" => 0,
+        "deny" => 2,
+        _ => 1,
+    }
+}
+
+fn set_toast(ui: &AppWindow, msg: &str, is_error: bool) {
+    ui.set_toast_text(msg.into());
+    ui.set_toast_is_error(is_error);
 }

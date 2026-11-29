@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    构建 Filebell 用户态组件（service / ui）。
+    构建 Filebell 用户态组件（service / ui）并汇总到 dist\ 目录，支持一步启动。
 #>
 [CmdletBinding()]
 param(
@@ -27,6 +27,15 @@ foreach ($crate in @('service', 'ui')) {
 }
 
 $outDir = if ($Configuration -eq 'release') { 'release' } else { 'debug' }
-Write-Host "完成：$root\service\target\$outDir\filebell-service.exe" -ForegroundColor Green
-Write-Host "完成：$root\ui\target\$outDir\filebell-ui.exe        # 托盘，常驻" -ForegroundColor Green
-Write-Host "完成：$root\ui\target\$outDir\filebell-window.exe    # Slint 主窗口，由托盘按需启动" -ForegroundColor Green
+$distDir = Join-Path $root 'dist'
+New-Item -ItemType Directory -Force $distDir | Out-Null
+
+Copy-Item (Join-Path $root "service\target\$outDir\filebell-service.exe") $distDir -Force
+Copy-Item (Join-Path $root "ui\target\$outDir\filebell-ui.exe") $distDir -Force
+Copy-Item (Join-Path $root "ui\target\$outDir\filebell-window.exe") $distDir -Force
+
+Write-Host ""
+Write-Host "汇总完成：$distDir" -ForegroundColor Green
+Write-Host "  - filebell-ui.exe        # 一步启动入口（双击即可自动拉起后台服务并常驻托盘）" -ForegroundColor Green
+Write-Host "  - filebell-service.exe   # 后台服务（由托盘自动无黑框提权拉起，或注册为 Windows 服务）" -ForegroundColor Green
+Write-Host "  - filebell-window.exe    # Slint 主窗口（按需启动，关窗即释放内存）" -ForegroundColor Green
