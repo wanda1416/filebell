@@ -1,0 +1,53 @@
+; FileBell Minifilter 安装信息（开发/内测用，未做 WHQL）
+; 正式分发前需要向 Microsoft 申请 minifilter altitude，并替换下面的占位值。
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = "ActivityMonitor"
+ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
+Provider    = %ProviderString%
+DriverVer   = 11/29/2026,1.0.0.0
+CatalogFile = FileBell.cat
+
+[DestinationDirs]
+DefaultDestDir       = 12
+FileBell.DriverFiles = 12
+
+[DefaultInstall]
+OptionDesc = %ServiceDesc%
+CopyFiles  = FileBell.DriverFiles
+
+[DefaultInstall.Services]
+AddService = %ServiceName%,,FileBell.Service
+
+[DefaultInstall.NTamd64]
+OptionDesc = %ServiceDesc%
+CopyFiles  = FileBell.DriverFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = %ServiceName%,,FileBell.Service
+
+[FileBell.Service]
+DisplayName    = %ServiceName%
+Description    = %ServiceDesc%
+ServiceType    = 2
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\FileBell.sys
+LoadOrderGroup = "FSFilter Activity Monitor"
+AddReg         = FileBell.AddRegistry
+
+[FileBell.AddRegistry]
+HKR,,"SupportedFeatures",0x00010001,0x1
+HKR,,"DebugFlags",0x00010001,0x0
+HKR,"Instances","DefaultInstance",0x00000000,"FileBell Instance"
+HKR,"Instances\FileBell Instance","Altitude",0x00000000,"370045"
+HKR,"Instances\FileBell Instance","Flags",0x00010001,0x0
+
+[FileBell.DriverFiles]
+FileBell.sys
+
+[Strings]
+ProviderString = "FileBell Project"
+ServiceName    = "FileBell"
+ServiceDesc    = "FileBell - protected folder access gate"

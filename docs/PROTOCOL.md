@@ -1,0 +1,73 @@
+# Filebell 内核/用户态协议
+
+源文件：[protocol/Protocol.h](../protocol/Protocol.h)
+
+当前版本：`FILEBELL_PROTOCOL_VERSION = 1`。M1 只使用路径拦截，协议结构已冻结，M2 启用端口通信。
+
+## 端口
+
+- 名称：`\FileBellPort`（用户态前缀 `\\.\`）。
+- 最大连接数：1。
+- 安全描述符：仅 SYSTEM。
+- 消息上限：4096 字节（`FILEBELL_MAX_MESSAGE_SIZE`）。
+
+## 消息头
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `Size` | `uint32_t` | 整条消息字节数，含消息头 |
+| `Version` | `uint16_t` | 协议版本，必须等于 1 |
+| `Type` | `uint16_t` | `1` 请求，`2` 回复 |
+
+校验顺序：长度、版本、类型、`RequestId`。任何一项不符直接丢弃，不得猜测或部分处理。
+
+## 访问请求（驱动 → 服务）
+
+| 字段 | 说明 |
+|---|---|
+| `RequestId` | 驱动分配，回复必须原样带回 |
+| `ProcessId` / `ParentProcessId` | 请求进程与父进程，父进程未知时为 0 |
+| `SessionId` | 会话 ID |
+| `DesiredAccess` | Create 的 `DesiredAccess` |
+| `CreateDisposition` | Create 的 `Disposition` |
+| `IsDirectory` | 预留；目录打开不进入询问 |
+| `ProcessPath` | 进程完整镜像路径，520 字符，NUL 结尾 |
+| `FilePath` | 目标文件规范化路径，1040 字符，NUL 结尾 |
+
+结构体总长约 3168 字节，低于 4096 上限。字符串截断时必须保留终止符。
+
+## 访问回复（服务 → 驱动）
+
+| 字段 | 说明 |
+|---|---|
+| `RequestId` | 对应请求 |
+| `Decision` | `1` 本次允许，`2` 一直允许，`3` 拒绝，`4` 永久拒绝 |
+| `Source` | 决定来源：用户、规则、忽略名单、超时、异常 |
+
+驱动只认 `Decision`；`Source` 用于日志与排查，不参与授权判断。
+
+## 决策优先级
+
+1. 永久拒绝（`DENY_ALWAYS`）
+2. 一直允许（`ALLOW_ALWAYS`）
+3. 本次允许（`ALLOW_ONCE`）
+4. 默认询问
+
+同时命中允许与拒绝规则时，拒绝优先。
+
+## 失败与超时
+
+| 情况 | 行为 |
+|---|---|
+| 端口未连接 / 已断开 | 拒绝 |
+| 发送消息失败 | 拒绝 |
+| 等待回复超时（默认关闭） | 拒绝并记录 `TIMEOUT` |
+| 队列已满 | 拒绝并记录 |
+| 回复版本或 `RequestId` 不符 | 丢弃该回复，原请求保持等待直至取消/卸载 |
+| 卷卸载、驱动卸载 | 拒绝全部未决请求 |
+
+## 结构对齐
+
+- 固定宽度整数，字符串为 UTF-16。
+- 默认 8 字节对齐，`#pragma pack(push, 8)`。
+- C 侧使用 `_Static_assert` 校验 `FILEBELL_ACCESS_REPLY` 为 24 字节；Rust 侧在 M2 接入时用相同布局的结构体与 `size_of` 断言。

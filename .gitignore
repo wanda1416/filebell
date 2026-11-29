@@ -1,0 +1,26 @@
+# Rust
+/target/
+**/target/
+
+# 驱动 / VS 构建产物
+driver/x64/
+driver/Debug/
+driver/Release/
+*.sys
+*.pdb
+*.obj
+*.ilk
+*.exp
+*.lib
+*.cat
+*.vcxproj.user
+.vs/
+
+# 本地产物
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.tmp
+build/
+out/

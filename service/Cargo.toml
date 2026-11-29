@@ -1,0 +1,14 @@
+[package]
+name = "filebell-service"
+version = "0.1.0"
+edition = "2021"
+description = "Filebell 后台服务：规则、日志与内核消息分发"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
