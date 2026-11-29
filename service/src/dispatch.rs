@@ -3,6 +3,7 @@
 //! 全程只读，不接触被监控文件，也不影响发起访问的进程。
 
 use std::collections::HashMap;
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -16,6 +17,8 @@ use crate::notify::Notifier;
 use crate::paths::PathMapper;
 
 const DEDUPE_WINDOW: Duration = Duration::from_secs(10);
+const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 
 #[repr(C)]
 struct WinSystemTime {
@@ -28,10 +31,22 @@ struct WinSystemTime {
     second: u16,
     milliseconds: u16,
 }
-
 #[link(name = "kernel32")]
 extern "system" {
     fn GetLocalTime(time: *mut WinSystemTime);
+    fn GetFileAttributesW(file_name: *const u16) -> u32;
+}
+
+fn is_directory_path(path: &str) -> bool {
+    if path.ends_with('\\') || path.ends_with('/') {
+        return true;
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -199,6 +214,11 @@ impl AlertSink {
         let interpreters = snap.settings.interpreters.clone();
         drop(snap);
 
+        // Explorer 等程序探测目录属性/图标时可能不带 FILE_DIRECTORY_FILE，但目标本身仍是目录；
+        // 只在命中受保护目录后再查属性，过滤目录本身与子目录句柄，只报告真正的文件访问。
+        if is_directory_path(&dos_path) {
+            return;
+        }
         if self.verbose {
             println!("[ETW] 命中 {dos_path}（CreateOptions=0x{create_options:X}）");
         }

@@ -170,14 +170,21 @@ fn normalize_dir(raw: &str) -> Option<String> {
 }
 
 /// 目录边界匹配，语义与驱动侧 `FileBellPathIsUnderPrefix` 一致。
+/// 仅匹配目录**内部**的子项，目录本身（无论是否带尾部反斜杠 `\`）一律不命中。
 pub fn path_matches(path_lower: &str, prefix_lower: &str) -> bool {
-    if !path_lower.starts_with(prefix_lower) {
+    let trimmed = if path_lower.len() > 3 {
+        path_lower.trim_end_matches('\\')
+    } else {
+        path_lower
+    };
+
+    if !trimmed.starts_with(prefix_lower) {
         return false;
     }
 
-    let rest = &path_lower[prefix_lower.len()..];
+    let rest = &trimmed[prefix_lower.len()..];
     if rest.is_empty() {
-        // 目录本身不提示。
+        // 目录本身（含 C:\FileBellTest 与 C:\FileBellTest\）不提示。
         return false;
     }
 
@@ -186,7 +193,7 @@ pub fn path_matches(path_lower: &str, prefix_lower: &str) -> bool {
         return true;
     }
 
-    rest.starts_with('\\')
+    rest.starts_with('\\') && rest.len() > 1
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -214,6 +221,8 @@ mod tests {
         assert!(path_matches("c:\\filebelltest\\a.txt", "c:\\filebelltest"));
         assert!(path_matches("c:\\filebelltest\\sub\\a.txt", "c:\\filebelltest"));
         assert!(!path_matches("c:\\filebelltest", "c:\\filebelltest"));
+        assert!(!path_matches("c:\\filebelltest\\", "c:\\filebelltest"));
+        assert!(!path_matches("c:\\filebelltest\\\\", "c:\\filebelltest"));
         assert!(!path_matches("c:\\filebelltest2\\a.txt", "c:\\filebelltest"));
         assert!(path_matches("c:\\a.txt", "c:\\"));
     }
