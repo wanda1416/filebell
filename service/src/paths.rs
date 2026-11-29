@@ -98,7 +98,11 @@ impl PathMapper {
             if nt_path.len() <= device.len() {
                 continue;
             }
-            if !nt_path[..device.len()].eq_ignore_ascii_case(device) {
+            // 用 get() 取前缀：设备名若切在多字节字符中间会返回 None，避免 panic。
+            let Some(head) = nt_path.get(..device.len()) else {
+                continue;
+            };
+            if !head.eq_ignore_ascii_case(device) {
                 continue;
             }
             let rest = &nt_path[device.len()..];

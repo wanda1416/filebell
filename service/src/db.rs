@@ -190,10 +190,7 @@ impl RuntimeSnapshot {
 
         for rule in self.rules.iter().filter(|r| r.dir_id == dir_id) {
             let matched = match (actor.actor_type, rule.actor_type.as_str()) {
-                (ActorType::Exe, "exe") => {
-                    rule.exe_path.to_lowercase() == path_lower
-                        || rule.exe_name.to_lowercase() == exe_lower
-                }
+                (ActorType::Exe, "exe") => rule.exe_path.to_lowercase() == path_lower,
                 (ActorType::Script, "script") | (ActorType::Module, "module") => {
                     rule.exe_name.to_lowercase() == exe_lower
                         && !script_lower.is_empty()
@@ -232,10 +229,7 @@ impl RuntimeSnapshot {
 
         for rule in self.rules.iter().filter(|r| r.dir_id == dir_id) {
             let matched = match (actor.actor_type, rule.actor_type.as_str()) {
-                (ActorType::Exe, "exe") => {
-                    rule.exe_path.to_lowercase() == path_lower
-                        || rule.exe_name.to_lowercase() == exe_lower
-                }
+                (ActorType::Exe, "exe") => rule.exe_path.to_lowercase() == path_lower,
                 (ActorType::Script, "script") | (ActorType::Module, "module") => {
                     rule.exe_name.to_lowercase() == exe_lower
                         && !script_lower.is_empty()
@@ -446,13 +440,11 @@ impl Database {
     pub fn add_dir(&self, raw_path: &str, mode: &str, note: &str) -> Result<ProtectedDir, String> {
         let (display_path, path_lower) = normalize_display_and_lower(raw_path)?;
         let mode = normalize_mode(mode);
-        let now = "2026-11-30 00:00:00";
-
         self.conn
             .execute(
                 "INSERT INTO protected_dirs (path, path_lower, mode, enabled, note, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?5)",
-                params![display_path, path_lower, mode, note.trim(), now],
+                 VALUES (?1, ?2, ?3, 1, ?4, datetime('now','localtime'), datetime('now','localtime'))",
+                params![display_path, path_lower, mode, note.trim()],
             )
             .map_err(|e| format!("添加目录失败（可能已存在）：{e}"))?;
 
@@ -482,7 +474,8 @@ impl Database {
         self.conn
             .execute(
                 "UPDATE protected_dirs
-                 SET path = ?1, path_lower = ?2, mode = ?3, enabled = ?4, note = ?5
+                 SET path = ?1, path_lower = ?2, mode = ?3, enabled = ?4, note = ?5,
+                     updated_at = datetime('now','localtime')
                  WHERE id = ?6",
                 params![display_path, path_lower, mode, enabled as i64, note.trim(), id],
             )
