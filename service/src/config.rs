@@ -3,6 +3,8 @@
 //! 默认位置 `%ProgramData%\Filebell\config.ini`，不存在时自动生成。
 //! 格式故意保持简单（INI 风格、UTF-8），不引入第三方解析库。
 
+#![allow(dead_code)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

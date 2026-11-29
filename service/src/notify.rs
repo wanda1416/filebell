@@ -1,13 +1,15 @@
 //! 命名管道服务端：把提示推给托盘程序。
 //!
-//! 单向、尽力而为：UI 没运行或读得慢，都不影响观察模式；
-//! 管道断开只意味着少一个提示渠道，日志照常写。
+//! 单向、非阻塞投递：
+//! - ETW 回调线程只做 `try_send` 写入有界内存通道，绝不阻塞在 `WriteFile` 上；
+//! - 后台管道线程独占 `pipe` 句柄，彻底消除句柄并发关闭竞态。
 
 use std::ffi::c_void;
 use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
-use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex};
+use std::ptr::null_mut;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\filebell-alerts";
@@ -18,7 +20,7 @@ const PIPE_TYPE_MESSAGE: u32 = 0x0000_0004;
 const PIPE_READMODE_MESSAGE: u32 = 0x0000_0002;
 const PIPE_WAIT: u32 = 0x0000_0000;
 const ERROR_PIPE_CONNECTED: u32 = 535;
-const INFINITE: u32 = 0xFFFF_FFFF;
+const QUEUE_CAPACITY: usize = 256;
 
 /// 允许本机已登录用户连接；观察模式不涉及决策，权限只影响提示可见性。
 const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)";
@@ -50,20 +52,7 @@ extern "system" {
         bytes_written: *mut u32,
         overlapped: *mut c_void,
     ) -> i32;
-    fn WaitForMultipleObjects(
-        count: u32,
-        handles: *const isize,
-        wait_all: i32,
-        milliseconds: u32,
-    ) -> u32;
-    fn CreateEventW(
-        attributes: *mut c_void,
-        manual_reset: i32,
-        initial_state: i32,
-        name: *const u16,
-    ) -> isize;
-    fn SetEvent(handle: isize) -> i32;
-    fn ResetEvent(handle: isize) -> i32;
+    fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
     fn CloseHandle(handle: isize) -> i32;
     fn GetLastError() -> u32;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
@@ -80,144 +69,138 @@ extern "system" {
 }
 
 fn wide(value: &str) -> Vec<u16> {
-    std::ffi::OsStr::new(value).encode_wide().chain(once(0)).collect()
+    std::ffi::OsStr::new(value)
+        .encode_wide()
+        .chain(once(0))
+        .collect()
 }
 
 pub struct Notifier {
-    connected: Mutex<isize>,
-    disconnect_event: isize,
-    stop_event: isize,
+    tx: SyncSender<String>,
 }
 
 impl Notifier {
     pub fn start(stop_event: isize) -> Arc<Self> {
-        let disconnect_event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
-        let notifier = Arc::new(Self {
-            connected: Mutex::new(0),
-            disconnect_event,
-            stop_event,
-        });
+        let (tx, rx) = mpsc::sync_channel::<String>(QUEUE_CAPACITY);
 
-        let worker = Arc::clone(&notifier);
         std::thread::Builder::new()
             .name("filebell-pipe".to_string())
             .stack_size(128 * 1024)
-            .spawn(move || worker.serve())
+            .spawn(move || serve(rx, stop_event))
             .ok();
 
-        notifier
+        Arc::new(Self { tx })
     }
 
-    fn serve(&self) {
-        if self.disconnect_event == 0 {
-            return;
-        }
-
-        loop {
-            if wait_signaled(self.stop_event, 0) {
-                return;
-            }
-
-            let pipe = self.create_pipe();
-            if pipe == INVALID_HANDLE_VALUE || pipe == 0 {
-                // 无法创建实例时不要空转。
-                std::thread::sleep(Duration::from_secs(5));
-                continue;
-            }
-
-            let connected = unsafe { ConnectNamedPipe(pipe, null_mut()) } != 0
-                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-
-            if connected {
-                *self.connected.lock().unwrap() = pipe;
-
-                let handles = [self.disconnect_event, self.stop_event];
-                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-
-                *self.connected.lock().unwrap() = 0;
-                unsafe { CloseHandle(pipe) };
-                unsafe { ResetEvent(self.disconnect_event) };
-            } else {
-                unsafe { CloseHandle(pipe) };
-            }
-
-            if wait_signaled(self.stop_event, 0) {
-                return;
-            }
-        }
-    }
-
-    fn create_pipe(&self) -> isize {
-        let name = wide(PIPE_NAME);
-        let sddl = wide(PIPE_SDDL);
-
-        let mut descriptor: *mut c_void = null_mut();
-        let mut attributes = SecurityAttributes {
-            length: std::mem::size_of::<SecurityAttributes>() as u32,
-            descriptor: null_mut(),
-            inherit_handle: 0,
-        };
-
-        let converted = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                1,
-                &mut descriptor,
-                null_mut(),
-            )
-        } != 0;
-
-        if converted {
-            attributes.descriptor = descriptor;
-        }
-
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                1,
-                8192,
-                8192,
-                0,
-                if converted { &mut attributes } else { null_mut() },
-            )
-        };
-
-        if converted {
-            unsafe { LocalFree(descriptor) };
-        }
-
-        pipe
-    }
-
-    /// 发送一条提示。失败只会丢失这次气泡，不影响日志与后续事件。
+    /// 非阻塞入队；队列满时静默丢弃，绝不反压 ETW 消费线程。
     pub fn send(&self, text: &str) {
-        let handle = *self.connected.lock().unwrap();
-        if handle == 0 || handle == INVALID_HANDLE_VALUE {
-            return;
-        }
-
-        let bytes = text.as_bytes();
-        // 截断到 UTF-8 字符边界，避免 UI 收到半截字符后整条丢弃。
-        let mut end = bytes.len().min(8192);
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let length = end as u32;
-        let mut written = 0u32;
-        let ok = unsafe { WriteFile(handle, bytes.as_ptr(), length, &mut written, null_mut()) };
-        if ok == 0 {
-            unsafe { SetEvent(self.disconnect_event) };
-        }
+        let _ = self.tx.try_send(text.to_string());
     }
 }
 
-fn wait_signaled(handle: isize, milliseconds: u32) -> bool {
+fn serve(rx: mpsc::Receiver<String>, stop_event: isize) {
+    loop {
+        if is_stopped(stop_event) {
+            return;
+        }
+
+        let pipe = create_pipe();
+        if pipe == INVALID_HANDLE_VALUE || pipe == 0 {
+            std::thread::sleep(Duration::from_secs(5));
+            continue;
+        }
+
+        let connected = unsafe { ConnectNamedPipe(pipe, null_mut()) } != 0
+            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+
+        if connected {
+            // 连接建立后先清掉积压的旧消息，避免托盘重连时被历史气泡淹没。
+            while rx.try_recv().is_ok() {}
+
+            loop {
+                if is_stopped(stop_event) {
+                    unsafe { CloseHandle(pipe) };
+                    return;
+                }
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(text) => {
+                        if !write_message(pipe, &text) {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        unsafe { CloseHandle(pipe) };
+                        return;
+                    }
+                }
+            }
+        }
+
+        unsafe { CloseHandle(pipe) };
+    }
+}
+
+fn create_pipe() -> isize {
+    let name = wide(PIPE_NAME);
+    let sddl = wide(PIPE_SDDL);
+
+    let mut descriptor: *mut c_void = null_mut();
+    let mut attributes = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: null_mut(),
+        inherit_handle: 0,
+    };
+
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } != 0;
+
+    if converted {
+        attributes.descriptor = descriptor;
+    }
+
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            1,
+            8192,
+            8192,
+            0,
+            if converted { &mut attributes } else { null_mut() },
+        )
+    };
+
+    if converted {
+        unsafe { LocalFree(descriptor) };
+    }
+
+    pipe
+}
+
+fn write_message(handle: isize, text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut end = bytes.len().min(8192);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let length = end as u32;
+    let mut written = 0u32;
+    unsafe { WriteFile(handle, bytes.as_ptr(), length, &mut written, null_mut()) != 0 }
+}
+
+fn is_stopped(handle: isize) -> bool {
     if handle == 0 {
         return false;
     }
-    (unsafe { WaitForMultipleObjects(1, &handle, 0, milliseconds) }) == 0
+    (unsafe { WaitForSingleObject(handle, 0) }) == 0
 }
 
 #[cfg(test)]
