@@ -274,18 +274,35 @@ impl Runtime {
 
         let stop_event = STOP_EVENT.load(Ordering::SeqCst);
         let notifier = notify::Notifier::start(stop_event);
-        let driver = driver_client::DriverBridge::try_connect(
+        let driver = match driver_client::DriverBridge::try_connect(
             Arc::clone(&snapshot_arc),
             Arc::clone(&db_arc),
             Arc::clone(&notifier),
-        );
-        if console {
-            if driver.is_some() {
-                println!("内核驱动已连接：\\FileBellPort（PROTECT 目录拦截已激活）");
-            } else {
-                println!("内核驱动未加载，当前运行于纯观察模式（OBSERVE）");
+        ) {
+            Ok(bridge) => {
+                if console {
+                    println!("内核驱动已连接：\\FileBellPort（PROTECT 目录拦截已激活）");
+                }
+                Some(bridge)
             }
-        }
+            Err(hr) => {
+                if console {
+                    let code = hr as u32;
+                    let hint = match code {
+                        0x8007_0002 => "驱动未加载（fltmc load FileBell）",
+                        0x8007_0005 => "权限不足（需管理员身份运行）",
+                        0x8007_04C9 | 0x8007_00AA | 0xC000_0236 => {
+                            "端口已被另一个 filebell-service.exe 占用"
+                        }
+                        _ => "可检查 fltmc filters 状态",
+                    };
+                    println!(
+                        "内核驱动未连接（HRESULT=0x{code:08X}，{hint}），当前运行于纯观察模式（OBSERVE）"
+                    );
+                }
+                None
+            }
+        };
         control::start(
             Arc::clone(&db_arc),
             Arc::clone(&snapshot_arc),
@@ -396,9 +413,13 @@ fn run_background() {
     wait_for_stop();
     runtime.stop();
 }
+
 fn run_console(verbose: bool) {
+    if !acquire_service_instance() {
+        eprintln!("已有另一个 filebell-service.exe 正在后台运行（会占用内核端口与控制管道），请先退出托盘或结束后台进程后再运行 --console。");
+        std::process::exit(2);
+    }
     ALLOW_PIPE_SHUTDOWN.store(true, Ordering::SeqCst);
-    create_stop_event();
     create_stop_event();
     unsafe {
         SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);

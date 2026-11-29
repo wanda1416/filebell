@@ -272,18 +272,22 @@ fn handle_request(
     let today = format_local_date();
     let db = db_lock.lock().unwrap_or_else(|p| p.into_inner());
     let mut dirty = false;
-
+    let active_mode = if driver.is_some() { "protect" } else { "observe" };
     let response = match req {
         ControlRequest::Ping => ControlResponse::ok(serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "mode": "observe"
+            "mode": active_mode,
+            "driver_connected": driver.is_some()
         })),
         ControlRequest::Shutdown => {
             let stopping = crate::request_pipe_shutdown();
             ControlResponse::ok(serde_json::json!({ "stopping": stopping }))
         }
         ControlRequest::GetOverview => match db.get_overview(&today) {
-            Ok(v) => ControlResponse::ok(v),
+            Ok(mut v) => {
+                v.mode = active_mode.to_string();
+                ControlResponse::ok(v)
+            }
             Err(e) => ControlResponse::err(e),
         },
         ControlRequest::ListDirs => match db.list_dirs(&today) {

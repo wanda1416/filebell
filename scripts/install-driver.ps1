@@ -1,4 +1,3 @@
-#Requires -Version 7.0
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
@@ -22,9 +21,12 @@ $serviceName = 'FileBell'
 $instanceName = 'FileBell Instance'
 $altitude = '370045'
 
-$source = Join-Path $root "driver\x64\$Configuration\FileBell.sys"
+$source = Join-Path $PSScriptRoot 'FileBell.sys'
 if (-not (Test-Path $source)) {
-    throw "找不到驱动文件：$source。先运行 scripts\build-driver.ps1。"
+    $source = Join-Path $root "driver\x64\$Configuration\FileBell.sys"
+}
+if (-not (Test-Path $source)) {
+    throw "找不到驱动文件：请将 FileBell.sys 放在同目录，或先运行 scripts\build-driver.ps1。"
 }
 
 $signature = Get-AuthenticodeSignature -FilePath $source

@@ -24,6 +24,7 @@ const FILEBELL_MSG_ACCESS_REQUEST: u16 = 1;
 const FILEBELL_MSG_ACCESS_REPLY: u16 = 2;
 const FILEBELL_MSG_SYNC_DIRS: u16 = 3;
 
+#[allow(dead_code)]
 const FILEBELL_ACCESS_READ: u32 = 1;
 const FILEBELL_ACCESS_WRITE: u32 = 2;
 const FILEBELL_ACCESS_DELETE: u32 = 3;
@@ -170,12 +171,12 @@ impl Drop for DriverBridge {
 }
 
 impl DriverBridge {
-    /// 尝试连接 `\FileBellPort`。驱动未加载时安静返回 `None`。
+    /// 尝试连接 `\FileBellPort`。返回 `Err(hresult)` 便于诊断未加载 / 端口被占用 / 权限不足。
     pub fn try_connect(
         snapshot: Arc<RwLock<RuntimeSnapshot>>,
         db: Arc<Mutex<Database>>,
         notifier: Arc<Notifier>,
-    ) -> Option<Arc<Self>> {
+    ) -> Result<Arc<Self>, i32> {
         let name: Vec<u16> = std::ffi::OsStr::new(FILEBELL_PORT_NAME)
             .encode_wide()
             .chain(once(0))
@@ -185,7 +186,7 @@ impl DriverBridge {
             FilterConnectCommunicationPort(name.as_ptr(), 0, null(), 0, null_mut(), &mut port)
         };
         if hr < 0 || port == 0 || port == -1 {
-            return None;
+            return Err(hr);
         }
 
         let bridge = Arc::new(Self {
@@ -204,7 +205,7 @@ impl DriverBridge {
             .spawn(move || worker_bridge.message_loop(snapshot, db, notifier))
             .ok();
 
-        Some(bridge)
+        Ok(bridge)
     }
 
     /// 将 SQLite 中的启用受保护目录转为 NT 设备路径前缀下发给内核。

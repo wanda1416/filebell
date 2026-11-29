@@ -35,8 +35,13 @@ struct AppState {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    // 默认使用轻量软件渲染器：兼容无 3D 加速的虚拟机，且比 OpenGL/GPU 上下文内存占用更低。
+    if std::env::var_os("SLINT_BACKEND").is_none() {
+        std::env::set_var("SLINT_BACKEND", "winit-software");
+    }
     let ui = AppWindow::new()?;
     let state = Rc::new(RefCell::new(AppState::default()));
+    reload_all(&ui, &state);
 
     // 刷新全部
     {
@@ -689,9 +694,18 @@ fn render_audit_rows(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
 
 fn refresh_overview(ui: &AppWindow) {
     if let Ok(ov) = control::get_overview() {
+        let is_protect = ov.mode == "protect";
+        ui.set_status_banner(
+            if is_protect {
+                "内核保护模式已激活（\\FileBellPort 已连接）· 设为「审批拦截」的目录将实时拦截未授权读写删"
+            } else {
+                "观察模式（OBSERVE）· 仅提示，不拦截（未检测到已加载的 FileBell 内核驱动）"
+            }
+            .into(),
+        );
         ui.set_ov_mode(
-            if ov.mode == "protect" {
-                "PROTECT 内核拦截"
+            if is_protect {
+                "PROTECT 内核拦截已激活"
             } else {
                 "OBSERVE 观察提示"
             }
