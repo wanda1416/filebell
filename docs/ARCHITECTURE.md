@@ -2,14 +2,58 @@
 
 > 产品定位：受保护目录的**提示 + 审批 + 日志**工具。不是杀毒软件，不是安全边界，不做反绕过。
 
-## 组件
+## 模式总览
+
+| 模式 | 实现位置 | 拦截 | 适用 |
+|---|---|---|---|
+| OBSERVE（默认，已实现） | `service/` ETW + `ui/` 托盘 | 否 | 只想被提醒、不能接受任何拦截风险 |
+| PROTECT（规划） | `driver/` Minifilter + `service/` 端口 + `ui/` 审批窗口 | 是 | 需要真正阻止访问 |
+
+两种模式共用目录边界匹配语义。OBSERVE 不加载 `driver/`，`protocol/` 的结构只在 PROTECT 使用。
+
+## OBSERVE：用户态观察链路
+
+```text
+Microsoft-Windows-Kernel-File（ETW）
+        │  Create（ID 12/13，keyword 0x80）
+        ▼
+filebell-service.exe（LocalSystem / 管理员）
+        │  TDH 解码 FileName · NT 路径转盘符 · 边界匹配 · 10s 去重
+        ├──► CSV 日志（%ProgramData%\Filebell\logs）
+        └──► 命名管道 ──► filebell-ui.exe 托盘气泡
+                              │ 右键「打开主窗口」
+                              └──► filebell-window.exe（Slint，关闭即退出）
+```
+
+UI 拆成两个进程，是为了让常驻部分足够轻：
+
+| 进程 | 运行时 | 生命周期 | 内存策略 |
+|---|---|---|---|
+| `filebell-ui.exe` | 原生 Win32 托盘 + 管道客户端 | 常驻 | 不链接 Slint；无窗口时不创建界面对象 |
+| `filebell-window.exe` | Slint 主窗口 | 按需启动，关窗即退出 | 界面框架内存随进程整体释放 |
+
+本机 release 实测：托盘常驻约 9MB，主窗口进程约 125MB，关闭窗口后立即归零（托盘内存不变）。
+
+- 事件是「访问已经发生」的通知，不存在挂起、超时、fail-closed。
+- 目录打开（`FILE_DIRECTORY_FILE`）丢弃，避免 Explorer 刷屏。
+- 高负载可能丢事件，服务停止时报告丢失数量。
+- 详细配置与限制见 [OBSERVE.md](OBSERVE.md)。
+
+## 组件（PROTECT 模式）
+
+OBSERVE 与 PROTECT 共用同一套双进程 UI（见上一节）：
 
 ```text
 ┌──────────────────────────────┐
-│ filebell-ui.exe              │  普通用户会话
-│ 托盘 + 授权弹窗 + 日志窗口    │  原生 Win32，单进程
+│ filebell-ui.exe              │  普通用户会话 · 常驻
+│ 原生 Win32 托盘（不含 UI 框架）│  低内存
 └──────────────┬───────────────┘
-               │ Named Pipe（M3）
+               │ 按需启动 / 关窗即退
+┌──────────────▼───────────────┐
+│ filebell-window.exe          │  普通用户会话
+│ Slint：概览 / 审批 / 历史 / 设置│  框架内存随进程释放
+└──────────────┬───────────────┘
+               │ Named Pipe
 ┌──────────────▼───────────────┐
 │ filebell-service.exe         │  Session 0
 │ 规则 / 日志 / 进程信息 / 分发 │  Rust，std 线程，无 async
@@ -21,13 +65,14 @@
 └──────────────────────────────┘
 ```
 
-- 服务运行在 Session 0，不能直接弹窗，因此拆出 UI 进程。
+- 服务运行在 Session 0，不能直接弹窗，因此拆出 UI 进程；托盘与主窗口再分两个进程以压低常驻内存。
 - UI 被杀或未启动时，新的请求按拒绝处理。
 - 驱动只拦 `IRP_MJ_CREATE`。放行后的句柄，其后续读写不再经过询问。
+- PROTECT 的审批交互落在 `filebell-window.exe`，OBSERVE 的只读展示也落在同一进程，切换模式不新增进程模型。
 
-## M1：硬编码拦截
+## PROTECT-M1：硬编码拦截
 
-当前代码只实现 M1，用于验证内核链路：
+当前驱动只实现 M1，用于验证内核链路（观察模式不需要它）：
 
 1. `DriverEntry` 注册并启动 Minifilter。
 2. `FileBellPreCreate` 只处理用户态请求。
@@ -59,7 +104,7 @@ M1 只比较卷内相对路径，所以所有卷上的 `\FileBellTest` 都会被
 | 项 | 做法 |
 |---|---|
 | 服务 | std 线程 + 阻塞 IO，线程栈 256–512KB，不引入 async runtime |
-| UI | 不引入 UI 框架；托盘常驻，窗口按需创建、关闭销毁 |
+| UI | 托盘常驻进程不链接 UI 框架；Slint 主窗口独立进程，关闭即退出、内存整体释放 |
 | 空闲 | 等待停止事件与设备/端口事件，不轮询 |
 | SQLite（M3） | `cache_size=-2000`、WAL、`synchronous=NORMAL`，日志定期清理 |
 | 驱动 | 只保留保护前缀表与规则哈希表，挂起队列有界 |

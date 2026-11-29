@@ -39,7 +39,8 @@ Test-Path 'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Micro
 
 ```text
 service\target\release\filebell-service.exe
-ui\target\release\filebell-ui.exe
+ui\target\release\filebell-ui.exe        # 托盘，常驻
+ui\target\release\filebell-window.exe    # Slint 主窗口，由托盘按需启动
 ```
 
 只验证类型：
@@ -48,6 +49,37 @@ ui\target\release\filebell-ui.exe
 cargo check --manifest-path service\Cargo.toml
 cargo check --manifest-path ui\Cargo.toml
 ```
+
+单元测试（不需要管理员，不触发 ETW）：
+
+```powershell
+cargo test --manifest-path service\Cargo.toml
+cargo test --manifest-path ui\Cargo.toml
+```
+
+## 运行观察模式（无需驱动）
+
+```powershell
+# 管理员 PowerShell：前台观察
+.\service\target\release\filebell-service.exe --console
+
+# 另一个普通 PowerShell：托盘提示
+.\ui\target\release\filebell-ui.exe
+
+# 造文件并触发
+New-Item -ItemType Directory -Force C:\FileBellTest | Out-Null
+Set-Content C:\FileBellTest\secret.txt 'bell'
+Get-Content C:\FileBellTest\secret.txt
+```
+
+预期：
+
+- 服务窗口出现 `[提示] ... 打开 C:\FileBellTest\secret.txt（仅提示，未阻止）`；
+- 托盘弹出气泡；
+- `%ProgramData%\Filebell\logs\alerts-YYYYMMDD.csv` 新增一行；
+- 文件内容仍然正常读出（观察模式不拦截）。
+
+排查采集问题时加 `--verbose`，会打印 ETW 事件 ID、关键字、卷映射与命中路径。原理与限制见 [OBSERVE.md](OBSERVE.md)。
 
 ## 构建驱动
 
@@ -73,7 +105,7 @@ driver\x64\Release\FileBell.sys
 
 因此构建出的 `.sys` 是**未签名**的。`testsigning on` 只允许加载用测试证书签名的驱动，未签名文件仍会加载失败；加载前需要自行用测试证书签名，或改用完整签名流程。
 
-## 加载与验证 M1
+## 加载与验证 PROTECT-M1（可选，观察模式不需要）
 
 > 未签名驱动只能在开启测试签名、关闭 Secure Boot 的机器（建议虚拟机）上加载。不要在日常主力机上试。
 
