@@ -2,6 +2,25 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本遵循语义化版本。未发布的改动记在「未发布」下，确认可交付后再打版本号与日期。
 
+## [0.2.0] - 2026-11-30
+
+结构化目录管理、真正执行者（Python/脚本）识别、SQLite 审计与热生效控制面落地。
+
+### 新增
+
+- `service/src/actor.rs`：内置解释器名单（`python.exe` / `node.exe` / `pwsh.exe` / `cmd.exe` / `java.exe` 等），结合 ETW `Microsoft-Windows-Kernel-Process` 与 `NtQueryInformationProcess` 维护实时进程表，解析真实脚本路径、模块名、内联脚本（`-c` / `-EncodedCommand`）及父进程调用链。
+- `service/src/db.rs`：引入 `rusqlite`（bundled 静态链接），落地 `%ProgramData%\Filebell\filebell.db`（WAL + `cache_size=-2000` + `synchronous=NORMAL`），支持旧 `config.ini` 自动迁移、按目录管理主体读写规则、多维审计查询、CSV 导出与自动保留清理。
+- `service/src/control.rs`：新增控制面命名管道 `\\.\pipe\filebell-control`（JSON 请求/响应），所有目录、规则与全局设置变更落盘 SQLite 并即时刷新内存快照热生效，无需重启服务。
+- `ui/src/control.rs` + `ui/ui/app.slint` + `ui/src/bin/filebell-window.rs`：彻底移除纯文本 `config.ini` 编辑，重构为「受保护目录 / 行为审计 / 概览 / 全局设置」四页，严格遵循**列表只读展示 + 独立二级弹层添加/编辑**原则；接入 Windows 原生 `IFileOpenDialog` 文件夹选择器；审计页支持多维筛选、时间明细/按执行者聚合双视图、调用链与命令行详情展开及一键导出 CSV。
+
+### 修复
+
+- `service/src/notify.rs`：改用有界内存通道 + 独立写线程，彻底消除同步管道写阻塞 ETW 回调线程与句柄并发关闭竞态。
+- `service/src/etw.rs`：清理残留会话改用独立属性缓冲，并为 `EtwSession` 实现 `Drop`。
+- `service/src/paths.rs`：命中未映射本地卷时按 5 秒冷却自动刷新卷表（兼容运行期热插拔 U 盘/VHD）。
+- `ui/src/main.rs`：新增 `Local\FileBellTraySingleInstance` 单实例 Mutex，防止托盘重复启动产生多图标。
+
+
 ## [0.1.0] - 2026-11-29
 
 观察模式（OBSERVE）落地：不加载驱动、纯用户态，命中保护目录只提示、绝不拦截。

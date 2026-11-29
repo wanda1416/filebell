@@ -14,7 +14,7 @@
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
-| OBSERVE 观察模式 | ETW 采集 → 目录匹配 → 去重 → CSV 日志 → 命名管道 → 托盘气泡；双进程 UI | ✅ 已完成，本机实测通过 |
+| OBSERVE 观察模式（v0.2.0） | ETW 文件 + 进程链采集 → 真正执行者（Python/脚本）识别 → SQLite 策略审计库 → 控制管道热生效 → 二级弹层 Slint UI | ✅ 已完成，单元测试与 release 构建通过 |
 | PROTECT-M1 | Minifilter 硬编码拦截 `C:\FileBellTest` | ✅ 已编译出未签名 `FileBell.sys`（观察模式不加载） |
 | PROTECT-M2 | Filter Communication Port + Cancel-Safe Queue + 审批弹窗（挂起/放行/超时拒绝） | ⬜ 未开始 |
 | PROTECT-M3 | SQLite 规则/日志、忽略名单 | ⬜ 未开始 |
