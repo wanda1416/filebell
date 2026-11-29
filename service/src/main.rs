@@ -1,16 +1,29 @@
 //! Filebell 后台服务。
 //!
-//! M1 阶段只是可运行骨架：注册为 Windows 服务（或 `--console` 前台运行），
-//! 报告运行状态并阻塞等待停止事件，不做任何文件决策。
+//! 当前实现为**观察模式**：用 ETW 实时读取 `Microsoft-Windows-Kernel-File`
+//! 的 Create 事件，命中保护目录时写日志并通过命名管道让托盘程序提示。
 //!
-//! M2 起在这里接入 Filter Manager 通信端口；M3 接入 SQLite 与命名管道。
+//! 观察模式完全不接触内核驱动，也没有任何拦截能力：
+//! 访问已经发生，提示只是事后通知，因此不会卡住任何应用。
+//!
 //! 设计约束：不使用 async 运行时，所有等待都是阻塞调用，空闲时零轮询。
+
+mod config;
+mod dispatch;
+mod etw;
+mod log;
+mod notify;
+mod paths;
 
 use std::ffi::c_void;
 use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use dispatch::AlertSink;
 
 const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
 const SERVICE_ACCEPT_STOP: u32 = 0x0000_0001;
@@ -75,6 +88,7 @@ extern "system" {
 static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static STOP_EVENT: AtomicIsize = AtomicIsize::new(0);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static CONFIG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 fn wide(value: &str) -> Vec<u16> {
     std::ffi::OsStr::new(value).encode_wide().chain(once(0)).collect()
@@ -161,6 +175,92 @@ unsafe extern "system" fn console_ctrl_handler(_control: u32) -> i32 {
     1
 }
 
+struct Runtime {
+    session: etw::EtwSession,
+    consumer: Option<std::thread::JoinHandle<u32>>,
+    sink: Arc<AlertSink>,
+}
+
+impl Runtime {
+    fn start(console: bool, verbose: bool) -> Result<Self, String> {
+        let config_path = CONFIG_PATH
+            .get()
+            .cloned()
+            .flatten()
+            .unwrap_or_else(config::default_config_path);
+
+        let (config, created) = config::Config::load_or_create(&config_path)?;
+
+        let data_dir = config_path
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let log_dir = data_dir.join("logs");
+
+        if console {
+            println!(
+                "Filebell Service {}（观察模式：仅提示，不拦截）",
+                env!("CARGO_PKG_VERSION")
+            );
+            println!("配置文件：{}", config_path.display());
+            println!("模式：{}", config.mode.as_str());
+            if created {
+                println!("未找到配置，已生成默认配置。");
+            }
+            println!("保护目录：{}", config.protect.join("；"));
+            println!("日志目录：{}", log_dir.display());
+
+            if verbose {
+                let mapper = paths::PathMapper::new();
+                for (device, drive) in mapper.volumes() {
+                    println!("卷映射：{device} → {drive}\\");
+                }
+            }
+        }
+
+        let stop_event = STOP_EVENT.load(Ordering::SeqCst);
+        let notifier = notify::Notifier::start(stop_event);
+        let sink = Arc::new(AlertSink::new(config, notifier, log_dir, console, verbose));
+
+        let session = etw::EtwSession::start()?;
+        let consumer = etw::open_consumer(event_callback, Arc::as_ptr(&sink) as *mut c_void)?;
+        let handle = consumer.run();
+
+        if console {
+            println!("ETW 会话已启用：{}", etw::SESSION_NAME);
+        }
+
+        Ok(Self {
+            session,
+            consumer: Some(handle),
+            sink,
+        })
+    }
+
+    fn stop(mut self) {
+        let lost = self.session.events_lost();
+        self.session.stop();
+
+        if let Some(handle) = self.consumer.take() {
+            let _ = handle.join();
+        }
+
+        println!("Filebell 观察统计：{}", self.sink.stats.summary());
+        if lost > 0 {
+            println!("注意：ETW 上报丢失 {lost} 个事件（负载过高），提示可能不完整。");
+        }
+    }
+}
+
+unsafe extern "system" fn event_callback(record: *mut etw::EventRecord) {
+    let context = etw::user_context(record);
+    if context.is_null() {
+        return;
+    }
+    let sink = &*(context as *const AlertSink);
+    sink.on_event(record);
+}
+
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let name = wide("FileBell");
     let handle = RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_handler), null_mut());
@@ -168,12 +268,21 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 
     report_status(SERVICE_START_PENDING, 1);
     create_stop_event();
-    report_status(SERVICE_RUNNING, 0);
 
-    // M2：在此阻塞读取 Filter Manager 通信端口。
-    wait_for_stop();
+    match Runtime::start(false, false) {
+        Ok(runtime) => {
+            report_status(SERVICE_RUNNING, 0);
+            wait_for_stop();
+            report_status(SERVICE_STOP_PENDING, 0);
+            runtime.stop();
+        }
+        Err(error) => {
+            eprintln!("Filebell 观察模式启动失败：{error}");
+            report_status(SERVICE_STOPPED, 0);
+            return;
+        }
+    }
 
-    report_status(SERVICE_STOP_PENDING, 0);
     let event = STOP_EVENT.load(Ordering::SeqCst);
     if event != 0 {
         CloseHandle(event);
@@ -182,19 +291,25 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     report_status(SERVICE_STOPPED, 0);
 }
 
-fn run_console() {
+fn run_console(verbose: bool) {
     create_stop_event();
     unsafe {
         SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
     }
 
-    println!(
-        "FileBell Service {} 控制台模式，等待停止信号（Ctrl+C）",
-        env!("CARGO_PKG_VERSION")
-    );
+    let runtime = match Runtime::start(true, verbose) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("启动失败：{error}");
+            eprintln!("提示：ETW 需要管理员权限；请以管理员身份打开 PowerShell 后重试。");
+            std::process::exit(3);
+        }
+    };
 
+    println!("观察中，按 Ctrl+C 停止。");
     wait_for_stop();
-    println!("FileBell Service 已停止");
+    runtime.stop();
+    println!("Filebell Service 已停止");
 }
 
 fn run_service() {
@@ -217,10 +332,46 @@ fn run_service() {
     }
 }
 
+fn parse_config_path(args: &[String]) -> Option<PathBuf> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--config" {
+            if let Some(value) = args.get(index + 1) {
+                return Some(std::path::absolute(value).unwrap_or_else(|_| PathBuf::from(value)));
+            }
+            return None;
+        }
+        if let Some(value) = arg.strip_prefix("--config=") {
+            return Some(std::path::absolute(value).unwrap_or_else(|_| PathBuf::from(value)));
+        }
+        index += 1;
+    }
+    None
+}
+
 fn main() {
-    let console_mode = std::env::args().any(|arg| arg == "--console");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let console_mode = args.iter().any(|arg| arg == "--console");
+    let verbose = args.iter().any(|arg| arg == "--verbose");
+
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!(
+            "Filebell 观察模式\n\
+             \n\
+             用法：filebell-service.exe [--console] [--config <path>]\n\
+             \n\
+             --console   前台运行，便于调试（默认以 Windows 服务方式启动）\n\
+             --verbose   打印每一条 ETW 事件，用于排查采集问题\n\
+             --config    指定配置文件，默认 %ProgramData%\\Filebell\\config.ini"
+        );
+        return;
+    }
+
+    let _ = CONFIG_PATH.set(parse_config_path(&args));
+
     if console_mode {
-        run_console();
+        run_console(verbose);
     } else {
         run_service();
     }
