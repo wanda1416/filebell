@@ -9,7 +9,7 @@
 
 PFLT_FILTER gFileBellFilterHandle = NULL;
 
-static VOID FileBellUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags);
+static NTSTATUS FileBellUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags);
 
 static const FLT_OPERATION_REGISTRATION gFileBellCallbacks[] = {
     { IRP_MJ_CREATE, 0, FileBellPreCreate, NULL },
@@ -37,7 +37,7 @@ static const FLT_REGISTRATION gFileBellRegistration = {
     NULL                            /* SectionNotificationCallback */
 };
 
-static VOID FileBellUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
+static NTSTATUS FileBellUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
 {
     UNREFERENCED_PARAMETER(Flags);
 
@@ -47,6 +47,8 @@ static VOID FileBellUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
         FltUnregisterFilter(gFileBellFilterHandle);
         gFileBellFilterHandle = NULL;
     }
+
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject,

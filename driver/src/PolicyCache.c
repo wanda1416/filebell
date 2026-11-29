@@ -50,7 +50,7 @@ FILEBELL_POLICY FileBellPolicyLookup(_In_ PFLT_FILE_NAME_INFORMATION NameInfo,
     }
 
     for (i = 0; i < gProtectedPathCount; i++) {
-        if (FileBellPathIsUnderPrefix(&NameInfo->Path, &gProtectedPaths[i])) {
+        if (FileBellPathIsUnderPrefix(&NameInfo->ParentDir, &gProtectedPaths[i])) {
             return FILEBELL_POLICY_DENY;
         }
     }

@@ -27,6 +27,11 @@ if (-not (Test-Path $source)) {
     throw "找不到驱动文件：$source。先运行 scripts\build-driver.ps1。"
 }
 
+$signature = Get-AuthenticodeSignature -FilePath $source
+if ($signature.Status -ne 'Valid') {
+    Write-Warning "驱动签名状态为 $($signature.Status)。testsigning 模式要求测试证书签名，未签名 .sys 通常无法加载。"
+}
+
 $testsigning = (bcdedit.exe /enum '{current}' 2>$null | Out-String)
 if ($testsigning -notmatch 'testsigning\s+Yes') {
     Write-Warning '当前未开启 testsigning。未签名驱动加载会失败：先执行 bcdedit /set testsigning on 并重启（同时需关闭 Secure Boot）。'

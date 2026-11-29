@@ -6,21 +6,27 @@
 |---|---|---|
 | Windows | 11 x64 | 满足 |
 | Rust | stable-x86_64-pc-windows-msvc | 1.97.0 |
-| Visual Studio 2022 | 「使用 C++ 的桌面开发」 | 已安装 Community |
+| Visual Studio 2022 | 「使用 C++ 的桌面开发」+ WDK 组件 | 17.14 Community，已加装 DriverKit 组件 |
 | Windows SDK | 10.0.26100 | 已安装 |
-| WDK | Windows 11 对应版本 | **未安装** |
+| WDK | 10.1.26100.6584 | 已安装 |
 
-用户态组件现在就能构建。驱动需要先安装 WDK，安装程序需要管理员权限，脚本不会代为安装。
+驱动已经能在本机编译。安装 WDK 时还需要在 Visual Studio Installer 里加装 `Component.Microsoft.Windows.DriverKit` 与 `Component.Microsoft.Windows.DriverKit.BuildTools`，否则缺少 `WindowsKernelModeDriver10.0` 工具集：
 
-WDK 获取：<https://learn.microsoft.com/windows-hardware/drivers/download-the-wdk>
-安装时勾选与 Visual Studio 2022 集成。安装后确认：
+```powershell
+# 管理员 PowerShell
+& 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vs_installer.exe' modify `
+  --installPath 'C:\Program Files\Microsoft Visual Studio\2022\Community' `
+  --add Component.Microsoft.Windows.DriverKit `
+  --add Component.Microsoft.Windows.DriverKit.BuildTools `
+  --quiet --norestart
+```
+
+验证安装：
 
 ```powershell
 Test-Path 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\km\fltkernel.h'
-Test-Path 'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Microsoft\VC\v170\Platforms\x64\PlatformToolsets\WindowsKernelModeDriver10.0'
+Test-Path 'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Microsoft\VC\v170\Platforms\x64\PlatformToolsets\WindowsKernelModeDriver10.0\Toolset.props'
 ```
-
-两项都为 `True` 才能编译驱动。
 
 ## 构建用户态
 
@@ -56,6 +62,16 @@ cargo check --manifest-path ui\Cargo.toml
 ```text
 driver\x64\Release\FileBell.sys
 ```
+
+本地开发配置在 [FileBell.vcxproj](../driver/FileBell.vcxproj) 中做了三处放宽，正式分发前必须恢复：
+
+| 属性 | 本地值 | 正式做法 |
+|---|---|---|
+| `SpectreMitigation` | `false` | 安装 Spectre 缓解库组件并开启 |
+| `SignMode` | `Off` | 测试签名或 EV/WHQL 签名 |
+| `SkipPackageVerification` | `true` | 由完整 WDK 打包组件执行 InfVerif |
+
+因此构建出的 `.sys` 是**未签名**的。`testsigning on` 只允许加载用测试证书签名的驱动，未签名文件仍会加载失败；加载前需要自行用测试证书签名，或改用完整签名流程。
 
 ## 加载与验证 M1
 
@@ -98,10 +114,12 @@ bcdedit /set testsigning off      # 如需恢复
 
 | 现象 | 处理 |
 |---|---|
-| `fltmc load` 失败 | 检查 testsigning、Secure Boot、驱动是否被拦截；查看 `%SystemRoot%\inf\setupapi.dev.log` |
+| `fltmc load` 失败 | 检查 testsigning、Secure Boot、驱动是否已用测试证书签名；查看 `%SystemRoot%\inf\setupapi.dev.log` |
 | 所有文件访问都被拒绝 | 说明名称查询失败并触发了 fail-closed；立即 `fltmc unload FileBell`，再排查 |
 | 资源管理器卡顿 | 确认没有拦截目录枚举；M1 不注册 `IRP_MJ_DIRECTORY_CONTROL` |
-| 构建提示找不到 `WindowsKernelModeDriver10.0` | WDK 未与 VS 集成，重跑 WDK 安装程序 |
+| `MSB8040` Spectre 库缺失 | 安装 VS 的 `VC.Runtimes.x86.x64.Spectre` 组件，或保持项目里的 `SpectreMitigation=false` |
+| 构建提示找不到 `WindowsKernelModeDriver10.0` | WDK 已装但 VS 未集成，加装 `Component.Microsoft.Windows.DriverKit` |
+| `SIGNTASK: No file digest algorithm` | 项目已设 `SignMode=Off`；若开启签名，需同时配置证书与 `/fd SHA256` |
 
 ## 开发约定
 

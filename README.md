@@ -10,12 +10,12 @@ Filebell 是一个 Windows 11 x64 的本地文件访问提示与审批工具。�
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
-| M1 内核拦截 | 硬编码保护 `C:\FileBellTest`，命中直接返回 `STATUS_ACCESS_DENIED` | 代码完成，待装 WDK 编译验证 |
+| M1 内核拦截 | 硬编码保护 `C:\FileBellTest`，命中直接返回 `STATUS_ACCESS_DENIED` | 代码完成，已编译出 `FileBell.sys`；待在测试签名环境加载验证 |
 | M2 弹窗审批 | Filter Communication Port + Cancel-Safe Queue + 用户态回复 + 四个按钮 | 未开始 |
 | M3 规则与日志 | SQLite 规则/日志、忽略名单、日志窗口 | 未开始 |
 | M4 稳定性 | 并发、取消、断连、卸载、Driver Verifier | 未开始 |
 
-M1 阶段还没有弹窗：非内核态进程打开 `C:\FileBellTest` 下的文件会被直接拒绝，其他路径不受影响。
+M1 阶段还没有弹窗：非内核态进程打开 `C:\FileBellTest` 下的文件会被直接拒绝，其他路径不受影响。驱动未签名，只能在开启测试签名、关闭 Secure Boot 的虚拟机里加载。
 
 ## 目录
 

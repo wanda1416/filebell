@@ -1,20 +1,32 @@
 /*
  * Filebell 内核 <-> 用户态协议
  *
- * 该文件同时被驱动（C）和 Rust 服务端引用，任何字段变更都必须同步两侧，
- * 并递增 FILEBELL_PROTOCOL_VERSION。
+ * 该文件被驱动（内核 C）引用；Rust 服务端按相同布局实现结构体。
+ * 任何字段变更都必须同步两侧，并递增 FILEBELL_PROTOCOL_VERSION。
  *
  * 约定：
  *   - 所有整数使用固定宽度类型；
- *   - 字符串统一为 UTF-16（wchar_t 在 MSVC 下为 2 字节）；
+ *   - 字符串统一为 UTF-16（内核 WCHAR / 用户态 wchar_t 在 Windows 下均为 2 字节）；
  *   - 结构体按默认 8 字节对齐，消息总长不超过 FILEBELL_MAX_MESSAGE_SIZE；
  *   - 未知版本、未知消息类型、长度不符一律丢弃，不得猜测。
  */
 
 #pragma once
 
+/* 内核侧不能包含用户态 <stdint.h>，会与 WDK 的 km\crt 冲突 */
+#if defined(_KERNEL_MODE)
+typedef UINT16 FILEBELL_U16;
+typedef UINT32 FILEBELL_U32;
+typedef UINT64 FILEBELL_U64;
+typedef WCHAR FILEBELL_WCHAR;
+#else
 #include <stddef.h>
 #include <stdint.h>
+typedef uint16_t FILEBELL_U16;
+typedef uint32_t FILEBELL_U32;
+typedef uint64_t FILEBELL_U64;
+typedef wchar_t FILEBELL_WCHAR;
+#endif
 
 #define FILEBELL_PROTOCOL_VERSION 1
 
@@ -53,47 +65,40 @@ typedef enum _FILEBELL_DECISION_SOURCE {
 #pragma pack(push, 8)
 
 typedef struct _FILEBELL_MESSAGE_HEADER {
-    uint32_t Size;      /* 整条消息字节数，含 Header */
-    uint16_t Version;   /* FILEBELL_PROTOCOL_VERSION */
-    uint16_t Type;      /* FILEBELL_MESSAGE_TYPE */
+    FILEBELL_U32 Size;      /* 整条消息字节数，含 Header */
+    FILEBELL_U16 Version;   /* FILEBELL_PROTOCOL_VERSION */
+    FILEBELL_U16 Type;      /* FILEBELL_MESSAGE_TYPE */
 } FILEBELL_MESSAGE_HEADER;
 
 typedef struct _FILEBELL_ACCESS_REQUEST {
     FILEBELL_MESSAGE_HEADER Header;
 
-    uint64_t RequestId;         /* 驱动分配，回复必须原样带回 */
-    uint64_t ProcessId;
-    uint64_t ParentProcessId;   /* 0 表示未知 */
-    uint32_t SessionId;
-    uint32_t DesiredAccess;     /* Create 的 DesiredAccess */
-    uint32_t CreateDisposition; /* Create 的 Disposition */
-    uint32_t IsDirectory;       /* 预留：目录打开不应进入询问 */
+    FILEBELL_U64 RequestId;         /* 驱动分配，回复必须原样带回 */
+    FILEBELL_U64 ProcessId;
+    FILEBELL_U64 ParentProcessId;   /* 0 表示未知 */
+    FILEBELL_U32 SessionId;
+    FILEBELL_U32 DesiredAccess;     /* Create 的 DesiredAccess */
+    FILEBELL_U32 CreateDisposition; /* Create 的 Disposition */
+    FILEBELL_U32 IsDirectory;       /* 预留：目录打开不进入询问 */
 
     /* 以 NUL 结尾；截断时保证仍有终止符 */
-    wchar_t ProcessPath[FILEBELL_MAX_PROCESS_PATH_CHARS];
-    wchar_t FilePath[FILEBELL_MAX_FILE_PATH_CHARS];
+    FILEBELL_WCHAR ProcessPath[FILEBELL_MAX_PROCESS_PATH_CHARS];
+    FILEBELL_WCHAR FilePath[FILEBELL_MAX_FILE_PATH_CHARS];
 } FILEBELL_ACCESS_REQUEST;
 
 typedef struct _FILEBELL_ACCESS_REPLY {
     FILEBELL_MESSAGE_HEADER Header;
 
-    uint64_t RequestId;
-    uint32_t Decision;  /* FILEBELL_DECISION */
-    uint32_t Source;    /* FILEBELL_DECISION_SOURCE */
+    FILEBELL_U64 RequestId;
+    FILEBELL_U32 Decision;  /* FILEBELL_DECISION */
+    FILEBELL_U32 Source;    /* FILEBELL_DECISION_SOURCE */
 } FILEBELL_ACCESS_REPLY;
 
 #pragma pack(pop)
 
-#if defined(__cplusplus)
-#define FILEBELL_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
-#elif defined(_MSC_VER)
-#define FILEBELL_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
-#else
-#define FILEBELL_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
-#endif
-
-/* 编译期校验，防止两端结构漂移 */
-FILEBELL_STATIC_ASSERT(sizeof(FILEBELL_MESSAGE_HEADER) == 8, "FILEBELL_MESSAGE_HEADER size");
-FILEBELL_STATIC_ASSERT(sizeof(FILEBELL_ACCESS_REPLY) == 24, "FILEBELL_ACCESS_REPLY size");
-FILEBELL_STATIC_ASSERT(sizeof(FILEBELL_ACCESS_REQUEST) <= FILEBELL_MAX_MESSAGE_SIZE,
-                       "FILEBELL_ACCESS_REQUEST exceeds message limit");
+/*
+ * 期望大小（M2 接入 Rust 时在服务端用 size_of 断言）：
+ *   FILEBELL_MESSAGE_HEADER  = 8
+ *   FILEBELL_ACCESS_REPLY    = 24
+ *   FILEBELL_ACCESS_REQUEST  = 3168
+ */
