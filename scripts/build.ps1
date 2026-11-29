@@ -12,7 +12,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
-$profileArgs = if ($Configuration -eq 'release') { @('--release') } else { @() }
+# 注意：不要写成 $profileArgs = if (...) { @('--release') } else { @() }。
+# if 作为表达式时数组会被展开成标量字符串，splat 时每个字符会被当成独立参数传给 cargo。
+$profileArgs = @()
+if ($Configuration -eq 'release') { $profileArgs = @('--release') }
 
 foreach ($crate in @('service', 'ui')) {
     $manifest = Join-Path $root "$crate\Cargo.toml"
@@ -25,4 +28,5 @@ foreach ($crate in @('service', 'ui')) {
 
 $outDir = if ($Configuration -eq 'release') { 'release' } else { 'debug' }
 Write-Host "完成：$root\service\target\$outDir\filebell-service.exe" -ForegroundColor Green
-Write-Host "完成：$root\ui\target\$outDir\filebell-ui.exe" -ForegroundColor Green
+Write-Host "完成：$root\ui\target\$outDir\filebell-ui.exe        # 托盘，常驻" -ForegroundColor Green
+Write-Host "完成：$root\ui\target\$outDir\filebell-window.exe    # Slint 主窗口，由托盘按需启动" -ForegroundColor Green
