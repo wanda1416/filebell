@@ -1,8 +1,7 @@
 /*
- * FileBell Minifilter 入口。
+ * FileBell Minifilter 入口（PROTECT-M2）。
  *
- * 职责：注册过滤器、启动/停止过滤、卸载清理。
- * 具体的拦截决策见 PreCreate.c，规则见 PolicyCache.c。
+ * 职责：注册过滤器、初始化动态策略缓存与通信端口 \FileBellPort、启动过滤、卸载清理。
  */
 
 #include "FileBell.h"
@@ -13,6 +12,7 @@ static NTSTATUS FileBellUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags);
 
 static const FLT_OPERATION_REGISTRATION gFileBellCallbacks[] = {
     { IRP_MJ_CREATE, 0, FileBellPreCreate, NULL },
+    { IRP_MJ_SET_INFORMATION, 0, FileBellPreSetInfo, NULL },
     { IRP_MJ_CLEANUP, 0, FileBellPreCleanup, NULL },
     { IRP_MJ_CLOSE, 0, FileBellPreClose, NULL },
     { IRP_MJ_OPERATION_END }
@@ -41,13 +41,16 @@ static NTSTATUS FileBellUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
 {
     UNREFERENCED_PARAMETER(Flags);
 
-    FileBellPolicyUninitialize();
+    /* 先关端口唤醒并结束未决请求，再卸载过滤与清理策略表 */
+    FileBellPortUninitialize();
 
     if (gFileBellFilterHandle != NULL) {
         FltUnregisterFilter(gFileBellFilterHandle);
         gFileBellFilterHandle = NULL;
     }
 
+    FileBellPolicyUninitialize();
+    DbgPrint("FileBell: filter unloaded\n");
     return STATUS_SUCCESS;
 }
 
@@ -72,7 +75,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
         return status;
     }
 
-    status = FltStartFiltering(gFileBellFilterHandle);
+    status = FileBellPortInitialize(gFileBellFilterHandle);
     if (!NT_SUCCESS(status)) {
         FileBellPolicyUninitialize();
         FltUnregisterFilter(gFileBellFilterHandle);
@@ -80,6 +83,15 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
         return status;
     }
 
-    DbgPrint("FileBell: filter started, protecting \\FileBellTest\n");
+    status = FltStartFiltering(gFileBellFilterHandle);
+    if (!NT_SUCCESS(status)) {
+        FileBellPortUninitialize();
+        FileBellPolicyUninitialize();
+        FltUnregisterFilter(gFileBellFilterHandle);
+        gFileBellFilterHandle = NULL;
+        return status;
+    }
+
+    DbgPrint("FileBell: filter started (PROTECT-M2, port=\\FileBellPort)\n");
     return STATUS_SUCCESS;
 }

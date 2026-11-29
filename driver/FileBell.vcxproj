@@ -88,6 +88,7 @@
     <ClCompile Include="src\Driver.c" />
     <ClCompile Include="src\PathMatcher.c" />
     <ClCompile Include="src\PolicyCache.c" />
+    <ClCompile Include="src\Port.c" />
     <ClCompile Include="src\PreCreate.c" />
   </ItemGroup>
   <ItemGroup>

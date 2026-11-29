@@ -1,14 +1,40 @@
 /*
- * Create / Cleanup / Close 回调。
+ * Create / SetInformation / Cleanup / Close 回调（PROTECT-M2）。
  *
- * M1：命中保护路径直接拒绝，不弹窗、不挂起。
- * M2：命中后进入 Cancel-Safe Queue，等待用户态回复。
+ * 关键安全边界：
+ *   1. 跳过内核态请求、分页 I/O、TopLevelIrp != NULL、卷打开、页文件、目录本身；
+ *   2. 跳过 filebell-service.exe 自身 I/O，彻底防止端口通信递归死锁；
+ *   3. 名称查询先查 NORMALIZED，失败降级 OPENED；常规路径不存在探测不误杀为 ACCESS_DENIED；
+ *   4. 精确区分 Read / Write / Delete，并在 SetInformation 拦截删除与重命名。
  */
 
 #include "FileBell.h"
 
-static NTSTATUS FileBellGetNameInfo(_In_ PFLT_CALLBACK_DATA Data,
-                                    _Outptr_ PFLT_FILE_NAME_INFORMATION *NameInfo)
+static FILEBELL_ACCESS_KIND ClassifyCreateAccess(_In_ ULONG DesiredAccess,
+                                                 _In_ ULONG CreateOptions)
+{
+    ULONG disposition = (CreateOptions >> 24) & 0xFF;
+
+    if (FlagOn(DesiredAccess, DELETE) ||
+        FlagOn(CreateOptions, FILE_DELETE_ON_CLOSE)) {
+        return FILEBELL_ACCESS_DELETE;
+    }
+
+    if (FlagOn(DesiredAccess,
+               FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+               FILE_WRITE_ATTRIBUTES | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE) ||
+        disposition == FILE_SUPERSEDE ||
+        disposition == FILE_CREATE ||
+        disposition == FILE_OVERWRITE ||
+        disposition == FILE_OVERWRITE_IF) {
+        return FILEBELL_ACCESS_WRITE;
+    }
+
+    return FILEBELL_ACCESS_READ;
+}
+
+static NTSTATUS FileBellGetNameInfoSafe(_In_ PFLT_CALLBACK_DATA Data,
+                                        _Outptr_ PFLT_FILE_NAME_INFORMATION *NameInfo)
 {
     NTSTATUS status;
 
@@ -19,10 +45,10 @@ static NTSTATUS FileBellGetNameInfo(_In_ PFLT_CALLBACK_DATA Data,
         FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
         NameInfo);
 
-    if (status == STATUS_FLT_NAME_CACHE_MISS) {
+    if (!NT_SUCCESS(status)) {
         status = FltGetFileNameInformation(
             Data,
-            FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_ALWAYS_ALLOW_CACHE_LOOKUP,
+            FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT,
             NameInfo);
     }
 
@@ -36,52 +62,157 @@ FLT_PREOP_CALLBACK_STATUS FileBellPreCreate(_Inout_ PFLT_CALLBACK_DATA Data,
     NTSTATUS status;
     PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
     FILEBELL_POLICY policy;
+    HANDLE pid;
+    ULONG createOptions;
+    ULONG desiredAccess = 0;
 
-    UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(CompletionContext);
 
-    /*
-     * 内核态请求（缓存管理器、分页 I/O、系统组件）不在这里拦截。
-     * 用户态忽略名单在 M3 由用户态判断。
-     */
-    if (Data->RequestorMode == KernelMode) {
+    /* 仅处理基于 IRP 的用户态非分页请求 */
+    if (!FLT_IS_IRP_OPERATION(Data) ||
+        Data->RequestorMode == KernelMode ||
+        FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO) ||
+        IoGetTopLevelIrp() != NULL) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    status = FileBellGetNameInfo(Data, &nameInfo);
+    /* 跳过页文件、重命名目标目录与卷句柄打开（如 \\.\C:） */
+    if (FlagOn(Data->Iopb->OperationFlags, SL_OPEN_PAGING_FILE | SL_OPEN_TARGET_DIRECTORY)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (FltObjects->FileObject != NULL &&
+        FlagOn(FltObjects->FileObject->Flags, FO_VOLUME_OPEN)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    createOptions = Data->Iopb->Parameters.Create.Options;
+    if (FlagOn(createOptions, FILE_DIRECTORY_FILE | FILE_OPEN_BY_FILE_ID)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    /* 跳过服务进程自身 I/O，防止递归死锁 */
+    pid = PsGetCurrentProcessId();
+    if (FileBellPortIsClientProcess(pid)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    status = FileBellGetNameInfoSafe(Data, &nameInfo);
     if (!NT_SUCCESS(status)) {
-        /*
-         * 拿不到名称就无法判断是否受保护。按 fail-closed 处理：
-         * 拒绝并记录，绝不静默放行。
-         */
-        DbgPrint("FileBell: name query failed 0x%08X, denying\n", status);
-        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-        Data->IoStatus.Information = 0;
-        return FLT_PREOP_COMPLETE;
+        /* 常规名称解析失败交回文件系统返回原错误，避免误杀系统探测 */
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
     status = FltParseFileNameInformation(nameInfo);
     if (!NT_SUCCESS(status)) {
-        DbgPrint("FileBell: parse name failed 0x%08X, denying\n", status);
         FltReleaseFileNameInformation(nameInfo);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    policy = FileBellPolicyLookup(nameInfo, createOptions);
+    if (policy == FILEBELL_POLICY_ALLOW) {
+        FltReleaseFileNameInformation(nameInfo);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    if (Data->Iopb->Parameters.Create.SecurityContext != NULL) {
+        desiredAccess = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
+    }
+
+    if (policy == FILEBELL_POLICY_ASK) {
+        FILEBELL_ACCESS_KIND kind = ClassifyCreateAccess(desiredAccess, createOptions);
+        ULONG disposition = (createOptions >> 24) & 0xFF;
+        FILEBELL_DECISION decision = FileBellPortAskUserMode(
+            pid,
+            desiredAccess,
+            disposition,
+            kind,
+            &nameInfo->Name);
+
+        FltReleaseFileNameInformation(nameInfo);
+
+        if (decision == FILEBELL_DECISION_ALLOW_ONCE ||
+            decision == FILEBELL_DECISION_ALLOW_ALWAYS) {
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+
         Data->IoStatus.Status = STATUS_ACCESS_DENIED;
         Data->IoStatus.Information = 0;
         return FLT_PREOP_COMPLETE;
     }
-
-    policy = FileBellPolicyLookup(nameInfo, Data->Iopb->Parameters.Create.Options);
 
     FltReleaseFileNameInformation(nameInfo);
+    Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+    Data->IoStatus.Information = 0;
+    return FLT_PREOP_COMPLETE;
+}
 
-    if (policy != FILEBELL_POLICY_ALLOW) {
-        DbgPrint("FileBell: denied create (pid=%lu, policy=%d)\n",
-                 (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), (int)policy);
-        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-        Data->IoStatus.Information = 0;
-        return FLT_PREOP_COMPLETE;
+FLT_PREOP_CALLBACK_STATUS FileBellPreSetInfo(_Inout_ PFLT_CALLBACK_DATA Data,
+                                             _In_ PCFLT_RELATED_OBJECTS FltObjects,
+                                             _Outptr_ PVOID *CompletionContext)
+{
+    FILE_INFORMATION_CLASS infoClass;
+    NTSTATUS status;
+    PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
+    FILEBELL_POLICY policy;
+    HANDLE pid;
+    FILEBELL_DECISION decision;
+
+    UNREFERENCED_PARAMETER(FltObjects);
+    UNREFERENCED_PARAMETER(CompletionContext);
+
+    if (!FLT_IS_IRP_OPERATION(Data) ||
+        Data->RequestorMode == KernelMode ||
+        FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO) ||
+        IoGetTopLevelIrp() != NULL) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    infoClass = Data->Iopb->Parameters.SetFileInformation.FileInformationClass;
+    if (infoClass != FileDispositionInformation &&
+        infoClass != FileDispositionInformationEx &&
+        infoClass != FileRenameInformation &&
+        infoClass != FileRenameInformationEx) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    pid = PsGetCurrentProcessId();
+    if (FileBellPortIsClientProcess(pid)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    status = FileBellGetNameInfoSafe(Data, &nameInfo);
+    if (!NT_SUCCESS(status)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    status = FltParseFileNameInformation(nameInfo);
+    if (!NT_SUCCESS(status)) {
+        FltReleaseFileNameInformation(nameInfo);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    policy = FileBellPolicyLookup(nameInfo, 0);
+    if (policy == FILEBELL_POLICY_ALLOW) {
+        FltReleaseFileNameInformation(nameInfo);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    decision = FileBellPortAskUserMode(
+        pid,
+        DELETE,
+        0,
+        FILEBELL_ACCESS_DELETE,
+        &nameInfo->Name);
+    FltReleaseFileNameInformation(nameInfo);
+
+    if (decision == FILEBELL_DECISION_ALLOW_ONCE ||
+        decision == FILEBELL_DECISION_ALLOW_ALWAYS) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+    Data->IoStatus.Information = 0;
+    return FLT_PREOP_COMPLETE;
 }
 
 FLT_PREOP_CALLBACK_STATUS FileBellPreCleanup(_Inout_ PFLT_CALLBACK_DATA Data,
@@ -91,8 +222,6 @@ FLT_PREOP_CALLBACK_STATUS FileBellPreCleanup(_Inout_ PFLT_CALLBACK_DATA Data,
     UNREFERENCED_PARAMETER(Data);
     UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(CompletionContext);
-
-    /* M2 在这里释放句柄级授权状态 */
     return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
@@ -103,7 +232,5 @@ FLT_PREOP_CALLBACK_STATUS FileBellPreClose(_Inout_ PFLT_CALLBACK_DATA Data,
     UNREFERENCED_PARAMETER(Data);
     UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(CompletionContext);
-
-    /* M2 在这里清理对象上下文 */
     return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
