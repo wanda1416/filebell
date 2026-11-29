@@ -1,14 +1,15 @@
 //! Filebell 后台服务。
 //!
-//! 当前实现为**观察模式**：用 ETW 实时读取 `Microsoft-Windows-Kernel-File`
-//! 的 Create 事件，命中保护目录时写日志并通过命名管道让托盘程序提示。
-//!
-//! 观察模式完全不接触内核驱动，也没有任何拦截能力：
-//! 访问已经发生，提示只是事后通知，因此不会卡住任何应用。
-//!
-//! 设计约束：不使用 async 运行时，所有等待都是阻塞调用，空闲时零轮询。
+//! 当前实现为**观察模式**：
+//! - 用 ETW 实时采集 `Microsoft-Windows-Kernel-File`（Create 事件）与 `Microsoft-Windows-Kernel-Process`（进程链与命令行）；
+//! - 规则与审计统一落盘 `%ProgramData%\Filebell\filebell.db`（SQLite WAL 低内存配置）；
+//! - 通过 `\\.\pipe\filebell-control` 对接前台 Slint 主窗口并支持热生效；
+//! - 通过 `\\.\pipe\filebell-alerts` 向常驻原生 Win32 托盘推送气泡提示。
 
+mod actor;
 mod config;
+mod control;
+mod db;
 mod dispatch;
 mod etw;
 mod log;
@@ -21,7 +22,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use dispatch::AlertSink;
 
@@ -82,7 +83,29 @@ extern "system" {
     fn SetEvent(handle: isize) -> i32;
     fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
     fn CloseHandle(handle: isize) -> i32;
-    fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+    fn CreateMutexW(
+        attributes: *mut c_void,
+        initial_owner: i32,
+        name: *const u16,
+    ) -> isize;
+    fn GetLastError() -> u32;
+    fn FreeConsole() -> i32;
+}
+
+const SERVICE_MUTEX_NAME: &str = "Global\\FileBellServiceSingleInstance";
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+fn acquire_service_instance() -> bool {
+    let name = wide(SERVICE_MUTEX_NAME);
+    let handle = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
+    if handle == 0 {
+        return true;
+    }
+    (unsafe { GetLastError() }) != ERROR_ALREADY_EXISTS
 }
 
 static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -91,7 +114,10 @@ static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CONFIG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 fn wide(value: &str) -> Vec<u16> {
-    std::ffi::OsStr::new(value).encode_wide().chain(once(0)).collect()
+    std::ffi::OsStr::new(value)
+        .encode_wide()
+        .chain(once(0))
+        .collect()
 }
 
 fn report_status(state: u32, wait_hint: u32) {
@@ -112,7 +138,11 @@ fn report_status(state: u32, wait_hint: u32) {
         controls_accepted: controls,
         win32_exit_code: 0,
         service_specific_exit_code: 0,
-        check_point: if state == SERVICE_RUNNING || state == SERVICE_STOPPED { 0 } else { 1 },
+        check_point: if state == SERVICE_RUNNING || state == SERVICE_STOPPED {
+            0
+        } else {
+            1
+        },
         wait_hint,
     };
 
@@ -137,7 +167,6 @@ fn wait_for_stop() {
         return;
     }
 
-    // 阻塞等待，空闲时不让 CPU 醒来轮询。
     unsafe {
         WaitForSingleObject(event, INFINITE);
     }
@@ -189,26 +218,35 @@ impl Runtime {
             .flatten()
             .unwrap_or_else(config::default_config_path);
 
-        let (config, created) = config::Config::load_or_create(&config_path)?;
-
         let data_dir = config_path
             .parent()
             .map(|parent| parent.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
+        let db_path = data_dir.join("filebell.db");
         let log_dir = data_dir.join("logs");
+
+        let database = db::Database::open(&db_path, Some(&config_path))?;
+        let today = dispatch::format_local_date();
+        let initial_snapshot = database.snapshot(&today)?;
 
         if console {
             println!(
                 "Filebell Service {}（观察模式：仅提示，不拦截）",
                 env!("CARGO_PKG_VERSION")
             );
-            println!("配置文件：{}", config_path.display());
-            println!("模式：{}", config.mode.as_str());
-            if created {
-                println!("未找到配置，已生成默认配置。");
-            }
-            println!("保护目录：{}", config.protect.join("；"));
+            println!("数据库：{}", db_path.display());
+            println!(
+                "保护目录：{}",
+                initial_snapshot
+                    .dirs
+                    .iter()
+                    .filter(|d| d.enabled)
+                    .map(|d| d.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("；")
+            );
             println!("日志目录：{}", log_dir.display());
+            println!("控制管道：{}", control::CONTROL_PIPE_NAME);
 
             if verbose {
                 let mapper = paths::PathMapper::new();
@@ -218,9 +256,21 @@ impl Runtime {
             }
         }
 
+        let db_arc = Arc::new(Mutex::new(database));
+        let snapshot_arc = Arc::new(RwLock::new(initial_snapshot));
+
         let stop_event = STOP_EVENT.load(Ordering::SeqCst);
         let notifier = notify::Notifier::start(stop_event);
-        let sink = Arc::new(AlertSink::new(config, notifier, log_dir, console, verbose));
+        control::start(Arc::clone(&db_arc), Arc::clone(&snapshot_arc), stop_event);
+
+        let sink = Arc::new(AlertSink::new(
+            snapshot_arc,
+            db_arc,
+            notifier,
+            log_dir,
+            console,
+            verbose,
+        ));
 
         let session = etw::EtwSession::start()?;
         let consumer = etw::open_consumer(event_callback, Arc::as_ptr(&sink) as *mut c_void)?;
@@ -291,6 +341,30 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     report_status(SERVICE_STOPPED, 0);
 }
 
+fn run_background() {
+    if !acquire_service_instance() {
+        return;
+    }
+    unsafe {
+        FreeConsole();
+    }
+    create_stop_event();
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    }
+
+    let runtime = match Runtime::start(false, false) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("后台模式启动失败：{error}");
+            std::process::exit(3);
+        }
+    };
+
+    wait_for_stop();
+    runtime.stop();
+}
+
 fn run_console(verbose: bool) {
     create_stop_event();
     unsafe {
@@ -353,17 +427,20 @@ fn parse_config_path(args: &[String]) -> Option<PathBuf> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let console_mode = args.iter().any(|arg| arg == "--console");
+    let background_mode = args.iter().any(|arg| arg == "--background");
     let verbose = args.iter().any(|arg| arg == "--verbose");
 
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "Filebell 观察模式\n\
+            "Filebell 观察模式 {}\n\
              \n\
-             用法：filebell-service.exe [--console] [--config <path>]\n\
+             用法：filebell-service.exe [--console | --background] [--verbose] [--config <path>]\n\
              \n\
-             --console   前台运行，便于调试（默认以 Windows 服务方式启动）\n\
-             --verbose   打印每一条 ETW 事件，用于排查采集问题\n\
-             --config    指定配置文件，默认 %ProgramData%\\Filebell\\config.ini"
+             --console     前台运行，便于调试（默认以 Windows 服务方式启动）\n\
+             --background  无黑框后台运行（供托盘程序一步提权拉起）\n\
+             --verbose     打印每一条 ETW 事件，用于排查采集问题\n\
+             --config      指定旧配置文件所在目录，默认 %ProgramData%\\Filebell\\config.ini",
+            env!("CARGO_PKG_VERSION")
         );
         return;
     }
@@ -372,6 +449,8 @@ fn main() {
 
     if console_mode {
         run_console(verbose);
+    } else if background_mode {
+        run_background();
     } else {
         run_service();
     }

@@ -1,10 +1,8 @@
-//! ETW 观察模式：实时消费 `Microsoft-Windows-Kernel-File` 的 Create 事件。
+//! ETW 观察模式：同时订阅
+//! - `Microsoft-Windows-Kernel-File`（Create 事件）
+//! - `Microsoft-Windows-Kernel-Process`（ProcessStart / ProcessStop，用于维护实时进程表与命令行）
 //!
-//! 纯用户态，不挂载驱动、不拦截任何 I/O；事件是「已经发生」的通知，
-//! 因此天然不存在 fail-closed，也不存在卡死应用的可能。
-//!
-//! 结构体布局对齐 x64 的 `EVENT_TRACE_LOGFILEW` / `EVENT_RECORD`，
-//! 字段顺序不能随意调整。
+//! 纯用户态，不挂载驱动、不拦截任何 I/O；结构体布局对齐 x64。
 
 use std::ffi::{c_void, OsStr};
 use std::iter::once;
@@ -14,11 +12,18 @@ use std::thread::JoinHandle;
 
 pub const SESSION_NAME: &str = "FileBell-Observe";
 
-const KERNEL_FILE_PROVIDER: Guid = Guid::new(
+pub const KERNEL_FILE_PROVIDER: Guid = Guid::new(
     0xEDD0_8927,
     0x9CC4,
     0x4E65,
     [0xB9, 0x70, 0xC2, 0x56, 0x0F, 0xB5, 0xC2, 0x89],
+);
+
+pub const KERNEL_PROCESS_PROVIDER: Guid = Guid::new(
+    0x22FB_2CD6,
+    0x0E7B,
+    0x422B,
+    [0xA0, 0xC7, 0x2F, 0xAD, 0x1F, 0xD0, 0xE7, 0x16],
 );
 
 const SESSION_GUID: Guid = Guid::new(
@@ -28,10 +33,13 @@ const SESSION_GUID: Guid = Guid::new(
     [0x9C, 0x11, 0x3D, 0x5A, 0x8E, 0x42, 0x6F, 0x21],
 );
 
-/// 只启用文件名与 Create 两类关键字，避免全量文件 I/O 事件。
+/// 文件 Provider：只启用文件名与 Create 两类关键字。
 const KERNEL_FILE_KEYWORD_FILENAME: u64 = 0x10;
 const KERNEL_FILE_KEYWORD_CREATE: u64 = 0x80;
-const ENABLED_KEYWORDS: u64 = KERNEL_FILE_KEYWORD_FILENAME | KERNEL_FILE_KEYWORD_CREATE;
+const ENABLED_FILE_KEYWORDS: u64 = KERNEL_FILE_KEYWORD_FILENAME | KERNEL_FILE_KEYWORD_CREATE;
+
+/// 进程 Provider：只启用 WINEVENT_KEYWORD_PROCESS (0x10)。
+const KERNEL_PROCESS_KEYWORD_PROCESS: u64 = 0x10;
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -44,6 +52,7 @@ const PROCESS_TRACE_MODE_EVENT_RECORD: u32 = 0x1000_0000;
 
 const EVENT_CONTROL_CODE_ENABLE_PROVIDER: u32 = 1;
 const TRACE_LEVEL_VERBOSE: u8 = 5;
+const TRACE_LEVEL_INFORMATION: u8 = 4;
 
 const EVENT_TRACE_CONTROL_QUERY: u32 = 0;
 const EVENT_TRACE_CONTROL_STOP: u32 = 1;
@@ -54,7 +63,7 @@ const INVALID_TRACE_HANDLE: u64 = u64::MAX;
 pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Guid {
     pub data1: u32,
     pub data2: u16,
@@ -236,7 +245,11 @@ struct PropertyDataDescriptor {
 
 #[link(name = "advapi32")]
 extern "system" {
-    fn StartTraceW(session_handle: *mut u64, session_name: *const u16, properties: *mut EventTraceProperties) -> u32;
+    fn StartTraceW(
+        session_handle: *mut u64,
+        session_name: *const u16,
+        properties: *mut EventTraceProperties,
+    ) -> u32;
     fn ControlTraceW(
         session_handle: u64,
         session_name: *const u16,
@@ -293,7 +306,35 @@ fn wide(value: &str) -> Vec<u16> {
     OsStr::new(value).encode_wide().chain(once(0)).collect()
 }
 
-/// 一个正在运行的实时会话。Drop 前必须调用 `stop`，否则会话会残留。
+fn build_properties(name: &[u16]) -> Vec<u64> {
+    let props_size = std::mem::size_of::<EventTraceProperties>();
+    let total = props_size + name.len() * 2;
+    let words = (total + 7) / 8;
+    let mut props = vec![0u64; words];
+    let base = props.as_mut_ptr() as *mut u8;
+
+    unsafe {
+        let p = base as *mut EventTraceProperties;
+        (*p).wnode.buffer_size = total as u32;
+        (*p).wnode.flags = WNODE_FLAG_TRACED_GUID;
+        (*p).wnode.client_context = 1; // QPC 时间戳
+        (*p).wnode.guid = SESSION_GUID;
+        (*p).buffer_size = 64 * 1024;
+        (*p).minimum_buffers = 4;
+        (*p).maximum_buffers = 16;
+        (*p).flush_timer = 1;
+        (*p).log_file_mode = EVENT_TRACE_REAL_TIME_MODE;
+        (*p).logger_name_offset = props_size as u32;
+
+        let dst = base.add(props_size) as *mut u16;
+        for (index, word) in name.iter().enumerate() {
+            *dst.add(index) = *word;
+        }
+    }
+    props
+}
+
+/// 正在运行的实时 ETW 会话；实现 `Drop` 防止异常退出时会话残留。
 pub struct EtwSession {
     name: Vec<u16>,
     props: Vec<u64>,
@@ -301,58 +342,38 @@ pub struct EtwSession {
     running: bool,
 }
 
+impl Drop for EtwSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl EtwSession {
     pub fn start() -> Result<Self, String> {
         let name = wide(SESSION_NAME);
-        let props_size = std::mem::size_of::<EventTraceProperties>();
-        let total = props_size + name.len() * 2;
-        let words = (total + 7) / 8;
-        let mut props = vec![0u64; words];
-        let base = props.as_mut_ptr() as *mut u8;
 
-        unsafe {
-            let p = base as *mut EventTraceProperties;
-            (*p).wnode.buffer_size = total as u32;
-            (*p).wnode.flags = WNODE_FLAG_TRACED_GUID;
-            (*p).wnode.client_context = 1; // QPC 时间戳
-            (*p).wnode.guid = SESSION_GUID;
-            (*p).buffer_size = 64 * 1024;
-            (*p).minimum_buffers = 4;
-            (*p).maximum_buffers = 8;
-            // 1 秒刷新一次，保证提示及时又不至于频繁唤醒。
-            (*p).flush_timer = 1;
-            (*p).log_file_mode = EVENT_TRACE_REAL_TIME_MODE;
-            (*p).logger_name_offset = props_size as u32;
-
-            let dst = base.add(props_size) as *mut u16;
-            for (index, word) in name.iter().enumerate() {
-                *dst.add(index) = *word;
-            }
-        }
-
-        // 上次异常退出可能留下同名会话，先停掉再建。
+        // 用独立缓冲先停掉上次可能残留的同名会话，避免 ControlTraceW 改写后续 StartTraceW 的 props。
+        let mut stale_props = build_properties(&name);
         unsafe {
             ControlTraceW(
                 0,
                 name.as_ptr(),
-                base as *mut EventTraceProperties,
+                stale_props.as_mut_ptr() as *mut EventTraceProperties,
                 EVENT_TRACE_CONTROL_STOP,
             );
         }
 
+        let mut props = build_properties(&name);
         let mut handle: u64 = 0;
         let rc = unsafe {
             StartTraceW(
                 &mut handle,
                 name.as_ptr(),
-                base as *mut EventTraceProperties,
+                props.as_mut_ptr() as *mut EventTraceProperties,
             )
         };
         if rc != ERROR_SUCCESS {
-            return Err(format!(
-                "StartTraceW 失败（错误 {rc}）{}",
-                error_hint(rc)
-            ));
+            return Err(format!("StartTraceW 失败（错误 {rc}）{}", error_hint(rc)));
         }
 
         let rc = unsafe {
@@ -361,7 +382,7 @@ impl EtwSession {
                 &KERNEL_FILE_PROVIDER,
                 EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                 TRACE_LEVEL_VERBOSE,
-                ENABLED_KEYWORDS,
+                ENABLED_FILE_KEYWORDS,
                 0,
                 0,
                 null_mut(),
@@ -372,11 +393,28 @@ impl EtwSession {
                 ControlTraceW(
                     handle,
                     name.as_ptr(),
-                    base as *mut EventTraceProperties,
+                    props.as_mut_ptr() as *mut EventTraceProperties,
                     EVENT_TRACE_CONTROL_STOP,
                 );
             }
             return Err(format!("启用 Microsoft-Windows-Kernel-File 失败（错误 {rc}）"));
+        }
+
+        // 附加启用 Kernel-Process，用于捕获进程启动命令行与父进程链；失败时仅警告降级，不阻断文件监控。
+        let proc_rc = unsafe {
+            EnableTraceEx2(
+                handle,
+                &KERNEL_PROCESS_PROVIDER,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                TRACE_LEVEL_INFORMATION,
+                KERNEL_PROCESS_KEYWORD_PROCESS,
+                0,
+                0,
+                null_mut(),
+            )
+        };
+        if proc_rc != ERROR_SUCCESS {
+            eprintln!("警告：启用 Microsoft-Windows-Kernel-Process 失败（错误 {proc_rc}），将退回实时进程查询");
         }
 
         Ok(Self {
@@ -389,9 +427,7 @@ impl EtwSession {
 
     pub fn events_lost(&mut self) -> u32 {
         let p = self.props.as_mut_ptr() as *mut EventTraceProperties;
-        let rc = unsafe {
-            ControlTraceW(0, self.name.as_ptr(), p, EVENT_TRACE_CONTROL_QUERY)
-        };
+        let rc = unsafe { ControlTraceW(0, self.name.as_ptr(), p, EVENT_TRACE_CONTROL_QUERY) };
         if rc != ERROR_SUCCESS {
             return 0;
         }
@@ -413,13 +449,11 @@ impl EtwSession {
 
 pub struct TraceConsumer {
     name: Vec<u16>,
-    /// 必须活到 `ProcessTrace` 结束；字段本身不直接读取。
     #[allow(dead_code)]
     logfile: EventTraceLogfileW,
     handle: u64,
 }
 
-/// 打开实时消费者。`context` 会原样出现在每个 `EventRecord::user_context`。
 pub fn open_consumer(callback: EventCallback, context: *mut c_void) -> Result<TraceConsumer, String> {
     let name = wide(SESSION_NAME);
     let mut logfile: EventTraceLogfileW = unsafe { std::mem::zeroed() };
@@ -441,22 +475,17 @@ pub fn open_consumer(callback: EventCallback, context: *mut c_void) -> Result<Tr
     })
 }
 
-/// 只在单独线程里被 `ProcessTrace` 使用，原始指针不跨线程共享。
 unsafe impl Send for TraceConsumer {}
 
 impl TraceConsumer {
-    /// `ProcessTrace` 阻塞到会话停止；因此单独占一个线程。
     pub fn run(self) -> JoinHandle<u32> {
         std::thread::Builder::new()
             .name("filebell-etw".to_string())
             .stack_size(256 * 1024)
             .spawn(move || {
-                // 让 logfile 与 name 的生命周期覆盖整个 ProcessTrace。
                 let consumer = self;
                 let _ = &consumer.name;
-                let rc = unsafe {
-                    ProcessTrace(&consumer.handle, 1, null_mut(), null_mut())
-                };
+                let rc = unsafe { ProcessTrace(&consumer.handle, 1, null_mut(), null_mut()) };
                 if rc != ERROR_SUCCESS {
                     eprintln!("ProcessTrace 返回错误 {rc}，ETW 采集已中断");
                 }
@@ -467,8 +496,33 @@ impl TraceConsumer {
     }
 }
 
-/// 事件是否值得解析：Create（ID 12/13）或带 CREATE 关键字。
+pub fn provider_id(record: *const EventRecord) -> Guid {
+    unsafe { (*record).event_header.provider_id }
+}
+
+pub fn is_kernel_file_event(record: *const EventRecord) -> bool {
+    provider_id(record) == KERNEL_FILE_PROVIDER
+}
+
+pub fn is_kernel_process_event(record: *const EventRecord) -> bool {
+    provider_id(record) == KERNEL_PROCESS_PROVIDER
+}
+
+pub fn is_process_start_event(record: *const EventRecord) -> bool {
+    is_kernel_process_event(record)
+        && unsafe { (*record).event_header.event_descriptor.id == 1 }
+}
+
+pub fn is_process_stop_event(record: *const EventRecord) -> bool {
+    is_kernel_process_event(record)
+        && unsafe { (*record).event_header.event_descriptor.id == 2 }
+}
+
+/// 事件是否值得按文件 Create 解析：ID 12/13 或带 CREATE 关键字。
 pub fn is_create_event(record: *const EventRecord) -> bool {
+    if !is_kernel_file_event(record) {
+        return false;
+    }
     let header = unsafe { &(*record).event_header };
     let id = header.event_descriptor.id;
     id == 12 || id == 13 || (header.event_descriptor.keyword & KERNEL_FILE_KEYWORD_CREATE) != 0
@@ -489,7 +543,7 @@ pub fn event_identity(record: *const EventRecord) -> (u16, u64) {
     }
 }
 
-/// 用 TDH 按属性名取值，避免手写各版本 manifest 的字段偏移。
+/// 用 TDH 按属性名取 UTF-16 字符串。
 pub fn property_unicode(record: *const EventRecord, name: &str) -> Option<String> {
     let name_wide: Vec<u16> = name.encode_utf16().chain(once(0)).collect();
     let descriptor = PropertyDataDescriptor {
