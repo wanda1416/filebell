@@ -66,8 +66,17 @@ fn main() -> Result<(), slint::PlatformError> {
                     set_toast(&ui, "后台服务已在线", false);
                 }
                 Ok(false) => {
-                    std::thread::sleep(std::time::Duration::from_millis(900));
-                    reload_all(&ui, &st);
+                    // 服务刚拉起，建管道需要一点时间；用单次定时器延迟刷新，避免阻塞 UI 线程。
+                    let weak2 = ui.as_weak();
+                    let st2 = Rc::clone(&st);
+                    slint::Timer::single_shot(
+                        std::time::Duration::from_millis(900),
+                        move || {
+                            if let Some(ui) = weak2.upgrade() {
+                                reload_all(&ui, &st2);
+                            }
+                        },
+                    );
                 }
                 Err(e) => set_toast(&ui, &e, true),
             }

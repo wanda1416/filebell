@@ -40,7 +40,7 @@ extern "system" {
     ) -> i32;
     fn ReadFile(
         file: isize,
-        buffer: *mut u8,
+        buffer: *mut std::ffi::c_void,
         bytes_to_read: u32,
         bytes_read: *mut u32,
         overlapped: *mut std::ffi::c_void,
@@ -215,7 +215,7 @@ pub fn request_service_shutdown() {
     let _ = unsafe {
         ReadFile(
             handle,
-            buf.as_mut_ptr(),
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
             buf.len() as u32,
             &mut read,
             std::ptr::null_mut(),

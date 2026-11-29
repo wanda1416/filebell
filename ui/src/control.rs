@@ -52,7 +52,7 @@ extern "system" {
     ) -> i32;
     fn ReadFile(
         file: isize,
-        buffer: *mut u8,
+        buffer: *mut c_void,
         bytes_to_read: u32,
         bytes_read: *mut u32,
         overlapped: *mut c_void,
@@ -193,7 +193,7 @@ fn call_raw(payload: &serde_json::Value) -> Result<serde_json::Value, String> {
     let read_ok = unsafe {
         ReadFile(
             handle,
-            buf.as_mut_ptr(),
+            buf.as_mut_ptr() as *mut c_void,
             buf.len() as u32,
             &mut read,
             null_mut(),
