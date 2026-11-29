@@ -20,9 +20,11 @@ static FILEBELL_ACCESS_KIND ClassifyCreateAccess(_In_ ULONG DesiredAccess,
         return FILEBELL_ACCESS_DELETE;
     }
 
+    // MAXIMUM_ALLOWED / GENERIC_ALL 可能隐含写权限，归为 WRITE 走更严格的策略。
     if (FlagOn(DesiredAccess,
                FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
-               FILE_WRITE_ATTRIBUTES | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE) ||
+               FILE_WRITE_ATTRIBUTES | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE |
+               MAXIMUM_ALLOWED | GENERIC_ALL) ||
         disposition == FILE_SUPERSEDE ||
         disposition == FILE_CREATE ||
         disposition == FILE_OVERWRITE ||

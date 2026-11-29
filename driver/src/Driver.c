@@ -41,7 +41,8 @@ static NTSTATUS FileBellUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
 {
     UNREFERENCED_PARAMETER(Flags);
 
-    /* 先关端口唤醒并结束未决请求，再卸载过滤与清理策略表 */
+    /* 1) 先关端口唤醒并结束未决请求；2) 卸载过滤，确保在途回调全部返回；
+       3) 此时才可安全释放端口锁与策略表。 */
     FileBellPortUninitialize();
 
     if (gFileBellFilterHandle != NULL) {
@@ -49,6 +50,7 @@ static NTSTATUS FileBellUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
         gFileBellFilterHandle = NULL;
     }
 
+    FileBellPortCleanup();
     FileBellPolicyUninitialize();
     DbgPrint("FileBell: filter unloaded\n");
     return STATUS_SUCCESS;

@@ -155,6 +155,16 @@ VOID FileBellPortUninitialize(VOID)
     }
 
     FileBellPortDisconnect(NULL);
+    // 注意：不在这里删除 gPortLock。FltUnregisterFilter 之前仍可能有在途
+    // pre-create 回调查阅 gPortLock，删锁会 UAF；改由 FileBellPortCleanup 在
+    // FltUnregisterFilter 返回后释放。
+}
+
+VOID FileBellPortCleanup(VOID)
+{
+    if (!gPortInitialized) {
+        return;
+    }
 
     FltDeletePushLock(&gPortLock);
     gPortInitialized = FALSE;

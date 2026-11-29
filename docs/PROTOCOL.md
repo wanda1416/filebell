@@ -9,7 +9,7 @@
 - 名称：`\FileBellPort`（用户态前缀 `\\.\`）。
 - 最大连接数：1。
 - 安全描述符：仅 SYSTEM。
-- 消息上限：4096 字节（`FILEBELL_MAX_MESSAGE_SIZE`）。
+- 消息上限：64KB（`FILEBELL_MAX_MESSAGE_SIZE`，需容纳 SYNC_DIRS 整表）。
 
 ## 消息头
 

@@ -37,6 +37,7 @@ FILEBELL_POLICY FileBellPolicyLookup(_In_ PFLT_FILE_NAME_INFORMATION NameInfo,
 /* Port.c */
 NTSTATUS FileBellPortInitialize(_In_ PFLT_FILTER Filter);
 VOID FileBellPortUninitialize(VOID);
+VOID FileBellPortCleanup(VOID);
 BOOLEAN FileBellPortIsClientProcess(_In_ HANDLE ProcessId);
 FILEBELL_DECISION FileBellPortAskUserMode(_In_ HANDLE ProcessId,
                                           _In_ ULONG DesiredAccess,

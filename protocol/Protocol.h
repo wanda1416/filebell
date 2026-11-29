@@ -32,8 +32,8 @@ typedef wchar_t FILEBELL_WCHAR;
 /* Filter Manager 通信端口名称 */
 #define FILEBELL_PORT_NAME L"\\FileBellPort"
 
-/* 单条消息上限 */
-#define FILEBELL_MAX_MESSAGE_SIZE 4096
+/* 单条消息上限：需容纳 SYNC_DIRS（64 条目录 * 528B + 头），取 64KB */
+#define FILEBELL_MAX_MESSAGE_SIZE 65536
 
 /* 路径缓冲长度 */
 #define FILEBELL_MAX_PROCESS_PATH_CHARS 520
