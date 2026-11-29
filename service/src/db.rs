@@ -176,6 +176,54 @@ impl RuntimeSnapshot {
             .any(|f| f.eq_ignore_ascii_case(file_name))
     }
 
+    /// PROTECT 内核模式评估：按读 / 写删分别匹配主体规则。
+    /// 返回 `(allow_bool, decision_str, source_str)`。
+    pub fn evaluate_protect(
+        &self,
+        dir_id: i64,
+        action: &str,
+        actor: &ResolvedActor,
+    ) -> (bool, &'static str, &'static str) {
+        let exe_lower = actor.exe_name.to_lowercase();
+        let path_lower = actor.exe_path.to_lowercase();
+        let script_lower = actor.script_target.to_lowercase();
+
+        for rule in self.rules.iter().filter(|r| r.dir_id == dir_id) {
+            let matched = match (actor.actor_type, rule.actor_type.as_str()) {
+                (ActorType::Exe, "exe") => {
+                    rule.exe_path.to_lowercase() == path_lower
+                        || rule.exe_name.to_lowercase() == exe_lower
+                }
+                (ActorType::Script, "script") | (ActorType::Module, "module") => {
+                    rule.exe_name.to_lowercase() == exe_lower
+                        && !script_lower.is_empty()
+                        && rule.script_path.to_lowercase() == script_lower
+                }
+                (ActorType::Inline, "inline") => rule.exe_name.to_lowercase() == exe_lower,
+                _ => false,
+            };
+
+            if matched {
+                if actor.actor_type == ActorType::Inline && self.settings.block_inline_always {
+                    return (false, "denied", "inline_guard");
+                }
+                let policy = if action == "read" {
+                    rule.read_policy.as_str()
+                } else {
+                    rule.write_policy.as_str()
+                };
+                return match policy {
+                    "allow" => (true, "allowed", "rule_allow"),
+                    "deny" => (false, "denied", "rule_deny"),
+                    _ => (false, "denied", "rule_ask_unattended"),
+                };
+            }
+        }
+
+        // 未命中任何允许规则：fail-closed 拒绝（M2.5 接入审批弹窗后此处挂起弹审批窗）
+        (false, "denied", "default_deny")
+    }
+
     /// 评估某目录对该执行者的策略；返回 `(decision, source, should_notify_tray)`。
     pub fn evaluate_observe(&self, dir_id: i64, actor: &ResolvedActor) -> (&'static str, &'static str, bool) {
         let exe_lower = actor.exe_name.to_lowercase();

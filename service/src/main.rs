@@ -11,6 +11,7 @@ mod config;
 mod control;
 mod db;
 mod dispatch;
+mod driver_client;
 mod etw;
 mod log;
 mod notify;
@@ -218,6 +219,8 @@ struct Runtime {
     session: etw::EtwSession,
     consumer: Option<std::thread::JoinHandle<u32>>,
     sink: Arc<AlertSink>,
+    #[allow(dead_code)]
+    driver: Option<Arc<driver_client::DriverBridge>>,
 }
 
 impl Runtime {
@@ -271,7 +274,24 @@ impl Runtime {
 
         let stop_event = STOP_EVENT.load(Ordering::SeqCst);
         let notifier = notify::Notifier::start(stop_event);
-        control::start(Arc::clone(&db_arc), Arc::clone(&snapshot_arc), stop_event);
+        let driver = driver_client::DriverBridge::try_connect(
+            Arc::clone(&snapshot_arc),
+            Arc::clone(&db_arc),
+            Arc::clone(&notifier),
+        );
+        if console {
+            if driver.is_some() {
+                println!("内核驱动已连接：\\FileBellPort（PROTECT 目录拦截已激活）");
+            } else {
+                println!("内核驱动未加载，当前运行于纯观察模式（OBSERVE）");
+            }
+        }
+        control::start(
+            Arc::clone(&db_arc),
+            Arc::clone(&snapshot_arc),
+            driver.clone(),
+            stop_event,
+        );
 
         let sink = Arc::new(AlertSink::new(
             snapshot_arc,
@@ -294,6 +314,7 @@ impl Runtime {
             session,
             consumer: Some(handle),
             sink,
+            driver,
         })
     }
 

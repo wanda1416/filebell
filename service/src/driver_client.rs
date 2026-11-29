@@ -1,0 +1,436 @@
+//! 内核 Minifilter 通信端口客户端（`\FileBellPort`，协议 v2）。
+//!
+//! 优雅降级设计：
+//! - 若 `FileBell.sys` 未加载，`try_connect` 安静返回 `None`，服务继续以纯 OBSERVE 模式运行；
+//! - 若驱动已加载，自动将 SQLite 中的受保护目录转换为 NT 设备路径下发内核，
+//!   并在工作线程中接收驱动的访问询问，结合 `actor.rs` 解析真实 Python/脚本执行者与父进程链后回包决策。
+
+use std::ffi::c_void;
+use std::iter::once;
+use std::os::windows::ffi::OsStrExt;
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex, RwLock};
+
+use crate::actor::ProcessTable;
+use crate::db::{Database, RuntimeSnapshot};
+use crate::dispatch::format_local_time;
+use crate::notify::Notifier;
+use crate::paths::PathMapper;
+
+const FILEBELL_PROTOCOL_VERSION: u16 = 2;
+const FILEBELL_PORT_NAME: &str = r"\FileBellPort";
+
+const FILEBELL_MSG_ACCESS_REQUEST: u16 = 1;
+const FILEBELL_MSG_ACCESS_REPLY: u16 = 2;
+const FILEBELL_MSG_SYNC_DIRS: u16 = 3;
+
+const FILEBELL_ACCESS_READ: u32 = 1;
+const FILEBELL_ACCESS_WRITE: u32 = 2;
+const FILEBELL_ACCESS_DELETE: u32 = 3;
+
+const FILEBELL_DIR_MODE_OBSERVE: u32 = 1;
+const FILEBELL_DIR_MODE_PROTECT: u32 = 2;
+
+const FILEBELL_DECISION_ALLOW_ONCE: u32 = 1;
+const FILEBELL_DECISION_DENY: u32 = 3;
+
+const FILEBELL_SOURCE_RULE_ALLOW: u32 = 2;
+const FILEBELL_SOURCE_RULE_DENY: u32 = 3;
+const FILEBELL_SOURCE_IGNORE: u32 = 4;
+
+const MAX_PROCESS_PATH_CHARS: usize = 520;
+const MAX_FILE_PATH_CHARS: usize = 1040;
+const MAX_SYNC_DIRS: usize = 64;
+const MAX_DIR_PREFIX_CHARS: usize = 260;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MessageHeader {
+    size: u32,
+    version: u16,
+    msg_type: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AccessRequest {
+    header: MessageHeader,
+    request_id: u64,
+    process_id: u64,
+    parent_process_id: u64,
+    session_id: u32,
+    desired_access: u32,
+    create_disposition: u32,
+    access_kind: u32,
+    process_path: [u16; MAX_PROCESS_PATH_CHARS],
+    file_path: [u16; MAX_FILE_PATH_CHARS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AccessReply {
+    header: MessageHeader,
+    request_id: u64,
+    decision: u32,
+    source: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SyncDirEntry {
+    mode: u32,
+    reserved: u32,
+    prefix: [u16; MAX_DIR_PREFIX_CHARS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SyncDirsMsg {
+    header: MessageHeader,
+    count: u32,
+    reserved: u32,
+    entries: [SyncDirEntry; MAX_SYNC_DIRS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FilterMessageHeader {
+    reply_length: u32,
+    _pad: u32,
+    message_id: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FilterReplyHeader {
+    status: i32,
+    _pad: u32,
+    message_id: u64,
+}
+
+#[repr(C)]
+struct KernelGetMessagePacket {
+    flt_header: FilterMessageHeader,
+    body: AccessRequest,
+}
+
+#[repr(C)]
+struct KernelReplyMessagePacket {
+    flt_header: FilterReplyHeader,
+    body: AccessReply,
+}
+
+#[link(name = "fltlib")]
+extern "system" {
+    fn FilterConnectCommunicationPort(
+        port_name: *const u16,
+        options: u32,
+        context: *const c_void,
+        size_of_context: u16,
+        security_attributes: *mut c_void,
+        port: *mut isize,
+    ) -> i32;
+    fn FilterSendMessage(
+        port: isize,
+        in_buffer: *const c_void,
+        in_buffer_size: u32,
+        out_buffer: *mut c_void,
+        out_buffer_size: u32,
+        bytes_returned: *mut u32,
+    ) -> i32;
+    fn FilterGetMessage(
+        port: isize,
+        message_buffer: *mut c_void,
+        message_buffer_size: u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn FilterReplyMessage(
+        port: isize,
+        reply_buffer: *const c_void,
+        reply_buffer_size: u32,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CloseHandle(handle: isize) -> i32;
+}
+
+pub struct DriverBridge {
+    port: isize,
+    send_lock: Mutex<()>,
+}
+
+impl Drop for DriverBridge {
+    fn drop(&mut self) {
+        if self.port != 0 && self.port != -1 {
+            unsafe { CloseHandle(self.port) };
+        }
+    }
+}
+
+impl DriverBridge {
+    /// 尝试连接 `\FileBellPort`。驱动未加载时安静返回 `None`。
+    pub fn try_connect(
+        snapshot: Arc<RwLock<RuntimeSnapshot>>,
+        db: Arc<Mutex<Database>>,
+        notifier: Arc<Notifier>,
+    ) -> Option<Arc<Self>> {
+        let name: Vec<u16> = std::ffi::OsStr::new(FILEBELL_PORT_NAME)
+            .encode_wide()
+            .chain(once(0))
+            .collect();
+        let mut port: isize = 0;
+        let hr = unsafe {
+            FilterConnectCommunicationPort(name.as_ptr(), 0, null(), 0, null_mut(), &mut port)
+        };
+        if hr < 0 || port == 0 || port == -1 {
+            return None;
+        }
+
+        let bridge = Arc::new(Self {
+            port,
+            send_lock: Mutex::new(()),
+        });
+
+        if let Ok(guard) = snapshot.read() {
+            let _ = bridge.sync_dirs(&guard);
+        }
+
+        let worker_bridge = Arc::clone(&bridge);
+        std::thread::Builder::new()
+            .name("filebell-driver".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || worker_bridge.message_loop(snapshot, db, notifier))
+            .ok();
+
+        Some(bridge)
+    }
+
+    /// 将 SQLite 中的启用受保护目录转为 NT 设备路径前缀下发给内核。
+    pub fn sync_dirs(&self, snapshot: &RuntimeSnapshot) -> Result<(), String> {
+        let mapper = PathMapper::new();
+        let mut msg: SyncDirsMsg = unsafe { std::mem::zeroed() };
+        msg.header = MessageHeader {
+            size: std::mem::size_of::<SyncDirsMsg>() as u32,
+            version: FILEBELL_PROTOCOL_VERSION,
+            msg_type: FILEBELL_MSG_SYNC_DIRS,
+        };
+
+        let mut count = 0usize;
+        for dir in snapshot.dirs.iter().filter(|d| d.enabled) {
+            if count >= MAX_SYNC_DIRS {
+                break;
+            }
+            let nt_prefix = dos_to_nt_prefix(&dir.path, &mapper);
+            let mode = if dir.mode.eq_ignore_ascii_case("protect") {
+                FILEBELL_DIR_MODE_PROTECT
+            } else {
+                FILEBELL_DIR_MODE_OBSERVE
+            };
+            msg.entries[count].mode = mode;
+            copy_utf16(&mut msg.entries[count].prefix, &nt_prefix);
+            count += 1;
+        }
+        msg.count = count as u32;
+
+        let _guard = self.send_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut returned = 0u32;
+        let hr = unsafe {
+            FilterSendMessage(
+                self.port,
+                (&msg as *const SyncDirsMsg) as *const c_void,
+                std::mem::size_of::<SyncDirsMsg>() as u32,
+                null_mut(),
+                0,
+                &mut returned,
+            )
+        };
+        if hr < 0 {
+            return Err(format!("同步受保护目录到内核驱动失败（HRESULT 0x{:08X}）", hr as u32));
+        }
+        Ok(())
+    }
+
+    fn message_loop(
+        &self,
+        snapshot: Arc<RwLock<RuntimeSnapshot>>,
+        db: Arc<Mutex<Database>>,
+        notifier: Arc<Notifier>,
+    ) {
+        let mut mapper = PathMapper::new();
+        let mut processes = ProcessTable::new();
+        let mut packet: Box<KernelGetMessagePacket> =
+            Box::new(unsafe { std::mem::zeroed() });
+
+        loop {
+            let hr = unsafe {
+                FilterGetMessage(
+                    self.port,
+                    (packet.as_mut() as *mut KernelGetMessagePacket) as *mut c_void,
+                    std::mem::size_of::<KernelGetMessagePacket>() as u32,
+                    null_mut(),
+                )
+            };
+            if hr < 0 {
+                // 驱动卸载或端口断开
+                break;
+            }
+
+            let req = &packet.body;
+            if req.header.version != FILEBELL_PROTOCOL_VERSION
+                || req.header.msg_type != FILEBELL_MSG_ACCESS_REQUEST
+            {
+                continue;
+            }
+
+            let nt_path = read_utf16(&req.file_path);
+            let dos_path = mapper
+                .to_dos_or_refresh(&nt_path)
+                .unwrap_or_else(|| nt_path.clone());
+            let lower = dos_path.to_lowercase();
+            let pid = req.process_id as u32;
+            let action = match req.access_kind {
+                FILEBELL_ACCESS_WRITE => "write",
+                FILEBELL_ACCESS_DELETE => "delete",
+                _ => "read",
+            };
+
+            let snap = snapshot.read().unwrap_or_else(|p| p.into_inner());
+            let matched_dir = snap.match_dir(&lower).cloned();
+            let interpreters = snap.settings.interpreters.clone();
+            drop(snap);
+
+            let actor = processes.resolve(pid, &interpreters);
+
+            let snap = snapshot.read().unwrap_or_else(|p| p.into_inner());
+            let (allow, decision_str, source_str, reply_source) =
+                if snap.is_ignored_process(&actor.exe_name)
+                    || snap.is_windows_shell_noise(&actor.exe_name, &dos_path)
+                {
+                    (true, "allowed", "ignore", FILEBELL_SOURCE_IGNORE)
+                } else if let Some(ref dir) = matched_dir {
+                    let (ok, dec, src) = snap.evaluate_protect(dir.id, action, &actor);
+                    let rsrc = if ok {
+                        FILEBELL_SOURCE_RULE_ALLOW
+                    } else {
+                        FILEBELL_SOURCE_RULE_DENY
+                    };
+                    (ok, dec, src, rsrc)
+                } else {
+                    (true, "allowed", "not_protected", FILEBELL_SOURCE_IGNORE)
+                };
+            drop(snap);
+
+            let reply = KernelReplyMessagePacket {
+                flt_header: FilterReplyHeader {
+                    status: 0,
+                    _pad: 0,
+                    message_id: packet.flt_header.message_id,
+                },
+                body: AccessReply {
+                    header: MessageHeader {
+                        size: std::mem::size_of::<AccessReply>() as u32,
+                        version: FILEBELL_PROTOCOL_VERSION,
+                        msg_type: FILEBELL_MSG_ACCESS_REPLY,
+                    },
+                    request_id: req.request_id,
+                    decision: if allow {
+                        FILEBELL_DECISION_ALLOW_ONCE
+                    } else {
+                        FILEBELL_DECISION_DENY
+                    },
+                    source: reply_source,
+                },
+            };
+
+            let _ = unsafe {
+                FilterReplyMessage(
+                    self.port,
+                    (&reply as *const KernelReplyMessagePacket) as *const c_void,
+                    std::mem::size_of::<KernelReplyMessagePacket>() as u32,
+                )
+            };
+
+            if source_str != "ignore" && source_str != "not_protected" {
+                let time = format_local_time();
+                let mut db_guard = db.lock().unwrap_or_else(|p| p.into_inner());
+                db_guard.record_audit(
+                    &time,
+                    "protect",
+                    matched_dir.as_ref().map(|d| d.id),
+                    &dos_path,
+                    action,
+                    decision_str,
+                    source_str,
+                    pid,
+                    &actor,
+                    req.desired_access,
+                    0,
+                );
+                drop(db_guard);
+
+                if !allow {
+                    let display_actor = if actor.script_target.is_empty() {
+                        actor.exe_path.clone()
+                    } else {
+                        format!("{} ({})", actor.exe_name, actor.script_target)
+                    };
+                    let msg = format!(
+                        "v1\t{time}\t{pid}\t[已拦截:{action}] {display_actor}\t{dos_path}\t{:#x}",
+                        req.desired_access
+                    );
+                    notifier.send(&msg);
+                }
+            }
+        }
+    }
+}
+
+fn dos_to_nt_prefix(dos_path: &str, mapper: &PathMapper) -> String {
+    if dos_path.len() >= 2 && dos_path.as_bytes()[1] == b':' {
+        let drive = &dos_path[..2];
+        let rest = &dos_path[2..];
+        for (device, mapped_drive) in mapper.volumes() {
+            if mapped_drive.eq_ignore_ascii_case(drive) {
+                return format!("{device}{rest}");
+            }
+        }
+    }
+    dos_path.to_string()
+}
+
+fn copy_utf16(dest: &mut [u16], value: &str) {
+    if dest.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    for unit in value.encode_utf16() {
+        if i + 1 >= dest.len() {
+            break;
+        }
+        dest[i] = unit;
+        i += 1;
+    }
+    dest[i] = 0;
+}
+
+fn read_utf16(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_v2_struct_sizes_match_c_header() {
+        assert_eq!(std::mem::size_of::<MessageHeader>(), 8);
+        assert_eq!(std::mem::size_of::<AccessReply>(), 24);
+        assert_eq!(std::mem::size_of::<AccessRequest>(), 3168);
+        assert_eq!(std::mem::size_of::<SyncDirEntry>(), 528);
+        assert_eq!(std::mem::size_of::<FilterMessageHeader>(), 16);
+        assert_eq!(std::mem::size_of::<FilterReplyHeader>(), 16);
+    }
+}

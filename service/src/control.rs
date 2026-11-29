@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{AuditFilter, Database, GlobalSettings, RuntimeSnapshot};
 use crate::dispatch::format_local_date;
-
+use crate::driver_client::DriverBridge;
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\filebell-control";
 
 const INVALID_HANDLE_VALUE: isize = -1;
@@ -188,16 +188,22 @@ impl ControlResponse {
 pub fn start(
     db: Arc<Mutex<Database>>,
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    driver: Option<Arc<DriverBridge>>,
     stop_event: isize,
 ) {
     std::thread::Builder::new()
         .name("filebell-control".to_string())
         .stack_size(256 * 1024)
-        .spawn(move || serve(db, snapshot, stop_event))
+        .spawn(move || serve(db, snapshot, driver, stop_event))
         .ok();
 }
 
-fn serve(db: Arc<Mutex<Database>>, snapshot: Arc<RwLock<RuntimeSnapshot>>, stop_event: isize) {
+fn serve(
+    db: Arc<Mutex<Database>>,
+    snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    driver: Option<Arc<DriverBridge>>,
+    stop_event: isize,
+) {
     let mut read_buf = vec![0u8; MAX_PAYLOAD_BYTES];
 
     loop {
@@ -228,7 +234,7 @@ fn serve(db: Arc<Mutex<Database>>, snapshot: Arc<RwLock<RuntimeSnapshot>>, stop_
 
             if ok != 0 && bytes_read > 0 {
                 let req_str = String::from_utf8_lossy(&read_buf[..bytes_read as usize]);
-                let resp = handle_request(&req_str, &db, &snapshot);
+                let resp = handle_request(&req_str, &db, &snapshot, &driver);
                 let resp_bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| {
                     b"{\"ok\":false,\"error\":\"serialize failed\"}".to_vec()
                 });
@@ -256,6 +262,7 @@ fn handle_request(
     raw: &str,
     db_lock: &Arc<Mutex<Database>>,
     snapshot_lock: &Arc<RwLock<RuntimeSnapshot>>,
+    driver: &Option<Arc<DriverBridge>>,
 ) -> ControlResponse {
     let req: ControlRequest = match serde_json::from_str(raw.trim()) {
         Ok(r) => r,
@@ -394,6 +401,9 @@ fn handle_request(
 
     if dirty {
         if let Ok(new_snap) = db.snapshot(&today) {
+            if let Some(ref bridge) = driver {
+                let _ = bridge.sync_dirs(&new_snap);
+            }
             if let Ok(mut guard) = snapshot_lock.write() {
                 *guard = new_snap;
             }
