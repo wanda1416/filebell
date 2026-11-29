@@ -109,6 +109,10 @@ pub struct AuditEvent {
     pub hit_count: i64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalSettings {
     pub interpreters: Vec<String>,
@@ -116,6 +120,8 @@ pub struct GlobalSettings {
     pub retention_days: i64,
     pub max_db_mb: i64,
     pub block_inline_always: bool,
+    #[serde(default = "default_true")]
+    pub ignore_windows_shell_noise: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -225,9 +225,10 @@ impl AlertSink {
 
         let pid = etw::event_process_id(record);
         let actor = lock(&self.processes).resolve(pid, &interpreters);
-
         let snap = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
-        if snap.is_ignored_process(&actor.exe_name) {
+        if snap.is_ignored_process(&actor.exe_name)
+            || snap.is_windows_shell_noise(&actor.exe_name, &dos_path)
+        {
             self.stats.ignored.fetch_add(1, Ordering::Relaxed);
             return;
         }

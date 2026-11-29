@@ -179,6 +179,7 @@ export component AppWindow inherits Window {
     in-out property <string> set-retention-days: "30";
     in-out property <string> set-max-db-mb: "100";
     in-out property <bool> set-block-inline-always: true;
+    in-out property <bool> set-ignore-win-shell-noise: true;
 
     // 二级弹层 1：目录添加 / 编辑
     in-out property <bool> dir-modal-open: false;
@@ -1053,6 +1054,11 @@ export component AppWindow inherits Window {
                             CheckBox {
                                 text: "安全限制：禁止对内联脚本（如 python -c / powershell -enc）设置永久允许规则";
                                 checked <=> root.set-block-inline-always;
+                            }
+
+                            CheckBox {
+                                text: "自动放行 Windows 外壳常规探测（explorer.exe 探测 desktop.ini / folder.jpg / folder.gif / thumbs.db 等）";
+                                checked <=> root.set-ignore-win-shell-noise;
                             }
                         }
                     }

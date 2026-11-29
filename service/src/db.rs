@@ -61,6 +61,32 @@ pub struct AuditEvent {
     pub hit_count: i64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+const WINDOWS_SHELL_PROCESSES: &[&str] = &[
+    "explorer.exe",
+    "searchindexer.exe",
+    "searchprotocolhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "dllhost.exe",
+];
+
+const WINDOWS_SHELL_PROBE_FILES: &[&str] = &[
+    "desktop.ini",
+    "thumbs.db",
+    "folder.jpg",
+    "folder.jpeg",
+    "folder.gif",
+    "folder.png",
+    "folder.ico",
+    "albumartsmall.jpg",
+    "albumart.jpg",
+    "autorun.inf",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalSettings {
     pub interpreters: Vec<String>,
@@ -68,6 +94,8 @@ pub struct GlobalSettings {
     pub retention_days: i64,
     pub max_db_mb: i64,
     pub block_inline_always: bool,
+    #[serde(default = "default_true")]
+    pub ignore_windows_shell_noise: bool,
 }
 
 impl Default for GlobalSettings {
@@ -82,6 +110,7 @@ impl Default for GlobalSettings {
             retention_days: 30,
             max_db_mb: 100,
             block_inline_always: true,
+            ignore_windows_shell_noise: true,
         }
     }
 }
@@ -128,6 +157,23 @@ impl RuntimeSnapshot {
             .ignore_processes
             .iter()
             .any(|p| p.eq_ignore_ascii_case(&lower))
+    }
+
+    /// 识别 Windows 外壳常规元数据探测（如 explorer.exe 探测 folder.gif / folder.jpg / desktop.ini / thumbs.db）。
+    pub fn is_windows_shell_noise(&self, exe_name: &str, file_path: &str) -> bool {
+        if !self.settings.ignore_windows_shell_noise {
+            return false;
+        }
+        let proc_match = WINDOWS_SHELL_PROCESSES
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(exe_name));
+        if !proc_match {
+            return false;
+        }
+        let file_name = basename(file_path);
+        WINDOWS_SHELL_PROBE_FILES
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(file_name))
     }
 
     /// 评估某目录对该执行者的策略；返回 `(decision, source, should_notify_tray)`。
@@ -700,6 +746,9 @@ impl Database {
                 "block_inline_always" => {
                     settings.block_inline_always = pair.1 != "false" && pair.1 != "0";
                 }
+                "ignore_windows_shell_noise" => {
+                    settings.ignore_windows_shell_noise = pair.1 != "false" && pair.1 != "0";
+                }
                 _ => {}
             }
         }
@@ -722,6 +771,10 @@ impl Database {
             (
                 "block_inline_always",
                 if settings.block_inline_always { "true" } else { "false" }.to_string(),
+            ),
+            (
+                "ignore_windows_shell_noise",
+                if settings.ignore_windows_shell_noise { "true" } else { "false" }.to_string(),
             ),
         ];
 

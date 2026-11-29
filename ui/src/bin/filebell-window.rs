@@ -448,6 +448,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .unwrap_or(30);
             let max_db_mb = ui.get_set_max_db_mb().trim().parse::<i64>().unwrap_or(100);
             let block_inline_always = ui.get_set_block_inline_always();
+            let ignore_windows_shell_noise = ui.get_set_ignore_win_shell_noise();
 
             let settings = GlobalSettings {
                 interpreters,
@@ -455,6 +456,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 retention_days,
                 max_db_mb,
                 block_inline_always,
+                ignore_windows_shell_noise,
             };
             match control::update_settings(&settings) {
                 Ok(()) => {
@@ -711,6 +713,7 @@ fn refresh_settings(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
         ui.set_set_retention_days(settings.retention_days.to_string().into());
         ui.set_set_max_db_mb(settings.max_db_mb.to_string().into());
         ui.set_set_block_inline_always(settings.block_inline_always);
+        ui.set_set_ignore_win_shell_noise(settings.ignore_windows_shell_noise);
         state.borrow_mut().settings = Some(settings);
     }
 }
