@@ -85,6 +85,7 @@ extern "system" {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum ControlRequest {
     Ping,
+    Shutdown,
     GetOverview,
     ListDirs,
     AddDir {
@@ -270,6 +271,10 @@ fn handle_request(
             "version": env!("CARGO_PKG_VERSION"),
             "mode": "observe"
         })),
+        ControlRequest::Shutdown => {
+            let stopping = crate::request_pipe_shutdown();
+            ControlResponse::ok(serde_json::json!({ "stopping": stopping }))
+        }
         ControlRequest::GetOverview => match db.get_overview(&today) {
             Ok(v) => ControlResponse::ok(v),
             Err(e) => ControlResponse::err(e),

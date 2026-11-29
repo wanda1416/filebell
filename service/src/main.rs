@@ -151,6 +151,16 @@ fn report_status(state: u32, wait_hint: u32) {
     }
 }
 
+static ALLOW_PIPE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn request_pipe_shutdown() -> bool {
+    if !ALLOW_PIPE_SHUTDOWN.load(Ordering::SeqCst) {
+        return false;
+    }
+    signal_stop();
+    true
+}
+
 fn signal_stop() {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
     let event = STOP_EVENT.load(Ordering::SeqCst);
@@ -345,6 +355,7 @@ fn run_background() {
     if !acquire_service_instance() {
         return;
     }
+    ALLOW_PIPE_SHUTDOWN.store(true, Ordering::SeqCst);
     unsafe {
         FreeConsole();
     }
@@ -364,8 +375,9 @@ fn run_background() {
     wait_for_stop();
     runtime.stop();
 }
-
 fn run_console(verbose: bool) {
+    ALLOW_PIPE_SHUTDOWN.store(true, Ordering::SeqCst);
+    create_stop_event();
     create_stop_event();
     unsafe {
         SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);

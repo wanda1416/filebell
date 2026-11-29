@@ -304,6 +304,7 @@ fn show_menu(hwnd: HWND) {
 
         match command.0 as usize {
             IDM_EXIT => {
+                shared::request_service_shutdown();
                 let _ = DestroyWindow(hwnd);
             }
             IDM_MAIN => launch_window(),

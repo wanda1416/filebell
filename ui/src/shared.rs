@@ -10,15 +10,42 @@ use std::path::PathBuf;
 use windows::core::PCWSTR;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-
 const PIPE_NAME: &str = r"\\.\pipe\filebell-alerts";
 const CONTROL_PIPE_NAME: &str = r"\\.\pipe\filebell-control";
 const ERROR_PIPE_BUSY: u32 = 231;
+const INVALID_HANDLE_VALUE: isize = -1;
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const OPEN_EXISTING: u32 = 3;
 
 #[link(name = "kernel32")]
 extern "system" {
     fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
     fn GetLastError() -> u32;
+    fn CreateFileW(
+        file_name: *const u16,
+        desired_access: u32,
+        share_mode: u32,
+        security_attributes: *mut std::ffi::c_void,
+        creation_disposition: u32,
+        flags_and_attributes: u32,
+        template_file: isize,
+    ) -> isize;
+    fn WriteFile(
+        file: isize,
+        buffer: *const u8,
+        bytes_to_write: u32,
+        bytes_written: *mut u32,
+        overlapped: *mut std::ffi::c_void,
+    ) -> i32;
+    fn ReadFile(
+        file: isize,
+        buffer: *mut u8,
+        bytes_to_read: u32,
+        bytes_read: *mut u32,
+        overlapped: *mut std::ffi::c_void,
+    ) -> i32;
+    fn CloseHandle(handle: isize) -> i32;
 }
 
 pub fn data_dir() -> PathBuf {
@@ -145,6 +172,56 @@ pub fn ensure_service_running() -> Result<bool, String> {
         return Err("已取消或未能启动后台服务（需要管理员权限以启用 ETW 采集）".to_string());
     }
     Ok(false)
+}
+
+/// 通知由托盘拉起的后台服务（`--background`）优雅退出；正式 Windows 服务会忽略该消息。
+pub fn request_service_shutdown() {
+    let ctrl: Vec<u16> = std::ffi::OsStr::new(CONTROL_PIPE_NAME)
+        .encode_wide()
+        .chain(once(0))
+        .collect();
+    if unsafe { WaitNamedPipeW(ctrl.as_ptr(), 300) } == 0
+        && (unsafe { GetLastError() }) != ERROR_PIPE_BUSY
+    {
+        return;
+    }
+    let handle = unsafe {
+        CreateFileW(
+            ctrl.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle == 0 {
+        return;
+    }
+    let payload = br#"{"cmd":"shutdown"}"#;
+    let mut written = 0u32;
+    let _ = unsafe {
+        WriteFile(
+            handle,
+            payload.as_ptr(),
+            payload.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    let mut buf = [0u8; 256];
+    let mut read = 0u32;
+    let _ = unsafe {
+        ReadFile(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut read,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { CloseHandle(handle) };
 }
 
 pub fn default_config_text() -> String {
