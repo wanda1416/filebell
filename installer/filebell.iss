@@ -2,7 +2,7 @@
 ; 产出单文件安装包：dist\release\Filebell-Setup-{#AppVersion}-x64.exe
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.1.0"
 #endif
 
 #define AppName "Filebell"

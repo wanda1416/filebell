@@ -1,6 +1,6 @@
 [package]
 name = "filebell-ui"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2021"
 description = "Filebell 托盘（原生 Win32）与前台窗口（Slint）"
 autobins = false

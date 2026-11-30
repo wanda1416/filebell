@@ -24,8 +24,8 @@ $ui  = Join-Path $root 'dist\filebell.exe'
 $win = Join-Path $root 'dist\filebell-window.exe'
 
 if ($TestRelease) {
-    $setupExe = Join-Path $root 'dist\release\Filebell-Setup-0.2.0-x64.exe'
-    $kernExe  = Join-Path $root 'dist\release\Filebell-KernelMode-Setup-0.2.0-x64.exe'
+    $setupExe = Join-Path $root 'dist\release\Filebell-Setup-0.1.0-x64.exe'
+    $kernExe  = Join-Path $root 'dist\release\Filebell-KernelMode-Setup-0.1.0-x64.exe'
     Write-Host "==> 上传发行包至 $Remote" -ForegroundColor Cyan
     & $scp -i $IdentityFile -o BatchMode=yes $setupExe $kernExe "${Remote}:filebell-staging/"
     if ($LASTEXITCODE -ne 0) { throw "scp 上传发行包失败（exit $LASTEXITCODE）" }
@@ -34,8 +34,8 @@ if ($TestRelease) {
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $ErrorActionPreference = 'Continue'
 $stage = Join-Path $HOME 'filebell-staging'
-$setupExe = Join-Path $stage 'Filebell-Setup-0.2.0-x64.exe'
-$kernExe  = Join-Path $stage 'Filebell-KernelMode-Setup-0.2.0-x64.exe'
+$setupExe = Join-Path $stage 'Filebell-Setup-0.1.0-x64.exe'
+$kernExe  = Join-Path $stage 'Filebell-KernelMode-Setup-0.1.0-x64.exe'
 
 function Ping-Service {
     try {
@@ -57,7 +57,7 @@ fltmc unload FileBell 2>$null | Out-Null
 sc.exe delete FileBell 2>$null | Out-Null
 Remove-Item (Join-Path $env:SystemRoot 'System32\drivers\FileBell.sys') -Force -ErrorAction SilentlyContinue
 
-Write-Output '=== STEP 2: 静默安装主包 Filebell-Setup-0.2.0-x64.exe ==='
+Write-Output '=== STEP 2: 静默安装主包 Filebell-Setup-0.1.0-x64.exe ==='
 $p = Start-Process -FilePath $setupExe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="desktopicon,autostart"' -Wait -PassThru
 Write-Output ("SETUP_EXIT: " + $p.ExitCode)
 Start-Sleep -Seconds 2

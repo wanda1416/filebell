@@ -42,7 +42,10 @@ fn main() -> ExitCode {
 }
 
 fn print_help() {
-    println!("Filebell 内核保护模式独立安装工具 v0.2.0");
+    println!(
+        "Filebell 内核保护模式独立安装工具 v{}",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("说明：本工具内置未签名 FileBell.sys，全程在本机生成用户独有自签名证书，不含任何厂商默认证书。");
     println!();
     println!("用法：");
@@ -57,7 +60,10 @@ fn print_help() {
 fn interactive_menu() {
     loop {
         println!("================================================================");
-        println!("  Filebell 内核保护模式 · 独立自签名安装工具 v0.2.0");
+        println!(
+            "  Filebell 内核保护模式 · 独立自签名安装工具 v{}",
+            env!("CARGO_PKG_VERSION")
+        );
         println!("  声明：本工具不附带任何厂商证书，所有签名均在本机现场生成并仅限本机信任");
         println!("================================================================");
         println!("  [1] 检查本机环境状态（权限 / Secure Boot / testsigning / 驱动）");
