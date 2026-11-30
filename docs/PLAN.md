@@ -1,6 +1,6 @@
-# Filebell v0.2 → v1.0 架构演进与执行计划
+# Filebell v0.1 → v1.0 架构演进与执行计划
 
-> 状态：**Phase 1–3 已完成（v0.2.0）**；Phase 4（PROTECT-M2/M3 内核拦截与审批弹窗）待测试签名环境确认后实施
+> 状态：**Phase 1–3 已完成（v0.1.0）**；Phase 4（PROTECT-M2/M3 内核拦截与审批弹窗）待测试签名环境确认后实施
 > 关联文档：[ARCHITECTURE.md](ARCHITECTURE.md) · [OBSERVE.md](OBSERVE.md) · [PROTOCOL.md](PROTOCOL.md) · [AGENTS.md](../AGENTS.md)
 
 ---
@@ -64,7 +64,7 @@
    - 点击任意行展开详情：完整 `CommandLine`、解析出的 `script_target`、父进程调用链树、`DesiredAccess` / `CreateOptions`。
    - 支持一键导出当前筛选结果为 RFC4180 CSV 或 JSON。
 3. **概览（仪表盘）**
-   - 服务连接状态、内核驱动加载状态、今日真实命中统计（修正 v0.1.0 把昨日最新文件显示为今日的问题）、ETW 丢事件告警、双进程内存状态说明。
+   - 服务连接状态、内核驱动加载状态、今日真实命中统计（修正早期原型把昨日最新文件显示为今日的问题）、ETW 丢事件告警、双进程内存状态说明。
 4. **全局设置**
    - 解释器宿主名单管理（增删标签）、全局忽略进程、日志自动清理策略（保留天数 / 体积上限）、配置导入导出。
 5. **内核审批弹窗（PROTECT-M2）**
@@ -130,7 +130,7 @@ PRAGMA foreign_keys = ON;
 
 ### Phase 1：服务底座升级、并发修复与执行者识别（不依赖驱动） ✅ 已完成
 - **任务清单**：
-  1. 修复 v0.1.0 代码审计隐患：
+  1. 修复早期原型代码审计隐患：
      - `service/src/notify.rs`：引入有界通道 + 独立发送线程，彻底解耦 ETW 回调与同步管道写，消除句柄并发关闭竞态。
      - `service/src/etw.rs`：修复 `ControlTraceW` 后复用 `props` 缓冲问题；为 `EtwSession` 实现 `Drop`。
      - `service/src/paths.rs`：命中未映射卷时按需节流刷新 `QueryDosDeviceW` 卷表（支持热插拔 U 盘/VHD）。

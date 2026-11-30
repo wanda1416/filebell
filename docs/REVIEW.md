@@ -11,7 +11,7 @@
 | 位置 | 问题 | 建议 |
 |---|---|---|
 | `driver/src/Driver.c` | 仅挂 CREATE/SETINFO/CLEANUP/CLOSE，未挂 `IRP_MJ_WRITE`；策略生效前已打开的句柄可继续写。 | 评估挂 `IRP_MJ_WRITE`（注意性能）。 |
-| `driver/src/PreCreate.c` | 重命名只校验源路径，未校验目标路径，可把外部文件改名进保护目录。 | 校验 `FileRenameInformation` 的目标路径。 |
+| `driver/src/PreCreate.c` | 重命名目标路径解析（`FltGetDestinationFileNameInformation`）失败时按放行处理，属 fail-open；命中目标保护目录后统一按 `FILEBELL_ACCESS_DELETE` 上报，审批文案与实际「重命名」不符。 | 解析失败时拒绝或按写权限上报；为 rename 单独定义访问类型。 |
 | `driver/src/Port.c` | 端口安全描述符用默认值，Connect 未校验令牌，注释承诺的「仅 SYSTEM/Admin」无代码保证。 | 显式 SDDL + Connect 内校验。 |
 | `service/src/dispatch.rs` | ETW 消费线程内同步做 `GetFileAttributesW`（网络路径可能长时间阻塞）+ SQLite 写入，无背压。 | 投递到独立写队列。 |
 | `ui/src/control.rs` | 同步 `ReadFile` 无超时，回调都在 UI 线程，服务卡住会冻结窗口。 | 重叠 IO + 超时，或移到后台线程。 |
@@ -19,12 +19,12 @@
 
 ## P2 — 体验与健壮性
 
-- `ui/src/main.rs`：托盘「关于」框版本仍写 0.1.0；`CreateMutexW` 失败时允许多开；`TrackPopupMenu` 后缺 `WM_NULL`。
+- `ui/src/main.rs`：`CreateMutexW` 失败时允许多开。
+- `ui/src/bin/filebell-window.rs`：开机自启的 `schtasks` 查询/创建在 UI 线程同步执行，权限不足时只提示失败，不回滚勾选状态。
 - `ui/src/pipe.rs`：8KB 缓冲遇超长消息直接断开且不计数；`NMPWAIT_WAIT_FOREVER` 无超时。
 - `ui`：`shared/control/pipe` 三份重复的 Win32 声明，可改用 `windows` crate 的 `Win32_System_Pipes`。
-- `ui/ui/app.slint`：`dir.stats` 缺 `elide`（长文本挤压按钮）；toast 不自动消失；徽标显示的是本次拉取条数而非总数。
+- `ui/ui/app.slint`：`dir.stats` 缺 `elide`（长文本挤压按钮）；徽标显示的是本次拉取条数而非总数。
 - `service/src/driver_client.rs`：`copy_utf16` 静默截断超过缓冲的前缀；未映射盘/UNC 原样下发导致内核永不命中。
-- `service/src/log.rs`：CSV 未防公式注入（`= + - @` 开头）。
 - `scripts/install-driver.ps1`：先复制后 `fltmc unload`，驱动在用时重装会失败；`sign-driver-test.ps1` 用证书主题而非指纹选取。
 
 ## 验证基线

@@ -14,7 +14,7 @@
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
-| OBSERVE 观察模式（v0.2.0） | ETW 文件 + 进程链采集 → 真正执行者（Python/脚本）识别 → SQLite 策略审计库 → 控制管道热生效 → 二级弹层 Slint UI | ✅ 已完成，单元测试与 release 构建通过 |
+| OBSERVE 观察模式（v0.1.0） | ETW 文件 + 进程链采集 → 真正执行者（Python/脚本）识别 → SQLite 策略审计库 → 控制管道热生效 → 二级弹层 Slint UI | ✅ 已完成，单元测试与 release 构建通过 |
 | PROTECT-M1 | Minifilter 硬编码拦截 `C:\FileBellTest` | ✅ 已编译出未签名 `FileBell.sys`（观察模式不加载） |
 | PROTECT-M2 | `\FileBellPort` 通信端口 + 协议 v2 + 动态目录同步 + 读写删判定 | 🟡 驱动与 service 已实现；`--approve` 审批弹窗未完成 |
 | PROTECT-M3 | `IRP_MJ_SET_INFORMATION` 防删除/重命名、忽略名单 | ⬜ 未完成（SQLite 规则与审计已前置） |
@@ -85,21 +85,36 @@ filebell/
 │   ├── src/shared.rs                两进程共用的配置/日志读取
 │   ├── ui/app.slint                 Slint 界面定义
 │   └── build.rs                     slint-build 编译
-├── scripts/     构建 / 安装 / 卸载脚本
+├── tools/kernel-setup/  独立自签名内核驱动安装/卸载工具（编译时内嵌 FileBell.sys）
+├── installer/   Inno Setup 6 安装脚本（默认观察模式）
+├── scripts/     构建 / 打包 / 安装 / 卸载 / 虚拟机部署脚本
 └── docs/        架构 / 观察模式 / 构建 / 协议，索引见 docs/README.md
 ```
 
 - `target/`、构建产物、`*.pdb` 等不入 git（见 `.gitignore`）。
-- 两个 `Cargo.lock` 必须入库（二进制项目，保证可复现构建）。
+- 三个 `Cargo.lock`（service / ui / tools）必须入库（二进制项目，保证可复现构建）。
 - `.ps1` / `.cmd` / `.bat` 用 CRLF，其余用 LF（见 `.gitattributes`）。
 
-## 6. 提交规范
+## 6. CI 与发布
+
+- **CI**（`.github/workflows/ci.yml`）：推送 `main` / PR 触发，`windows-2022` 上检查 PowerShell 脚本语法、跑 `cargo test`（service + ui）并构建 release 产物。
+  - 驱动不在 CI 编译：托管 runner 不装 WDK，驱动验证按 [docs/BUILD.md](docs/BUILD.md) 在本机或测试签名 VM 完成。
+  - 暂不设 `cargo fmt --check` / clippy 门禁：现有代码尚未统一格式，先别让格式问题和真实回归混在一起。
+- **发布**（`.github/workflows/release.yml`）：推送版本标签（`0.1.0` 这种裸版本号，**不加 `v` 前缀**）触发，也可 `workflow_dispatch` 指定已有标签。
+  1. `validate`：校验标签格式、三处 `Cargo.toml`（service / ui / tools）版本与标签一致、`CHANGELOG.md` 存在对应版本条目，并抽取发布说明。
+  2. `build`：跑测试 → `package-release.ps1 -SkipDriverBuild -SkipKernelTool` 出 Inno Setup 安装包 → 打免安装 zip → 生成 `SHA256SUMS.txt`。
+  3. `publish`：校验产物非空与校验和，`gh release create --verify-tag` 创建 Release。
+- **发行包只含观察模式**：驱动未签名，内核版由用户本地构建，不随包分发。
+- 发布前手工动作：更新 `CHANGELOG.md`、同步三处 `Cargo.toml` 版本号、提交后再打标签推送。
+- 本地完整出包（含驱动与内核工具）：`.\scripts\package-release.ps1 -Version <版本>`，需 VS2022 + WDK + Inno Setup 6。
+
+## 7. 提交规范
 
 - 直接提交到 `main`，Conventional Commits，描述用中文：`feat:` / `fix:` / `docs:` / `refactor:` / `chore(scope):`。
 - 一次提交只做一件事；重构与内容修改分开。
 - 不擅自 `git push`，用户明确要求时才推送；推送前先展示 `git status` 与 `git log`。
 - 不把 token、密钥、凭据写进仓库、日志或归档。
 
-## 7. 每日收尾
+## 8. 每日收尾
 
 本次的关键结论、命令、踩坑，可复用的部分应同步沉淀到本文件第 4 节或对应 SKILL，不要只留在对话里。

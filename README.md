@@ -1,5 +1,8 @@
 # Filebell · 文件门铃
 
+[![CI](https://github.com/wanda1416/filebell/actions/workflows/ci.yml/badge.svg)](https://github.com/wanda1416/filebell/actions/workflows/ci.yml)
+[![Release](https://github.com/wanda1416/filebell/actions/workflows/release.yml/badge.svg)](https://github.com/wanda1416/filebell/actions/workflows/release.yml)
+
 > 受保护目录的访问门铃：谁想打开你的敏感文件，先按一下门铃。
 >
 > 给协作者 / Agent 的项目契约、上手入口、进度与踩坑记录见 [AGENTS.md](AGENTS.md)（克隆到任何工作区都自带）。
@@ -19,10 +22,22 @@ Filebell 是 Windows 11 x64 的本地文件访问提示工具。它不查毒、�
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
-| OBSERVE（v0.2.0） | ETW 文件 + 进程链采集、真正执行者（Python/脚本）识别、SQLite 策略审计、控制管道热生效、四页 Slint UI | 已完成，单元测试与 release 构建通过 |
+| OBSERVE（v0.1.0） | ETW 文件 + 进程链采集、真正执行者（Python/脚本）识别、SQLite 策略审计、控制管道热生效、四页 Slint UI | 已完成，单元测试与 release 构建通过 |
 | PROTECT-M1 | 硬编码保护 `C:\FileBellTest`，命中返回 `STATUS_ACCESS_DENIED` | 已编译出未签名的 `FileBell.sys`（观察模式不加载） |
 | PROTECT-M2 | `\FileBellPort` 通信端口、协议 v2、动态目录同步、读写删判定 | 驱动与 service 已实现；`--approve` 审批弹窗未完成 |
-| PROTECT-M3 | `IRP_MJ_SET_INFORMATION` 防删除/重命名、忽略名单 | 未完成（SQLite 规则与审计已在 0.2.0 前置落地） |
+| PROTECT-M3 | `IRP_MJ_SET_INFORMATION` 防删除/重命名、忽略名单 | 未完成（SQLite 规则与审计已在 0.1.0 前置落地） |
+
+## 安装（发行版）
+
+从 [Releases](https://github.com/wanda1416/filebell/releases) 下载，三种产物：
+
+| 产物 | 说明 |
+|---|---|
+| `Filebell-Setup-<版本>-x64.exe` | Inno Setup 安装包（推荐）：默认观察模式，安装时注册并启动 `FileBellService`，可选创建高权限开机自启计划任务 |
+| `Filebell-v<版本>-win64.zip` | 免安装版：解压后双击 `filebell.exe` 即可，文档随包附带 |
+| `SHA256SUMS.txt` | 上述产物的 SHA256 校验和 |
+
+发行包只含**用户态观察模式**。PROTECT 内核模式需要本地编译未签名驱动，只在测试签名环境加载，不随发行包分发，步骤见 [docs/BUILD.md](docs/BUILD.md)。
 
 ## 快速开始（观察模式）
 
@@ -67,7 +82,7 @@ sc.exe create FileBell binPath= "C:\path\to\filebell-service.exe" start= auto
 sc.exe start FileBell
 ```
 
-配置项、权限与限制见 [docs/OBSERVE.md](docs/OBSERVE.md)。v0.2.0 起配置与审计存于 `%ProgramData%\Filebell\filebell.db`（SQLite），旧 `config.ini` 会自动迁移。
+配置项、权限与限制见 [docs/OBSERVE.md](docs/OBSERVE.md)。v0.1.0 起配置与审计存于 `%ProgramData%\Filebell\filebell.db`（SQLite），旧 `config.ini` 会自动迁移。
 
 ## 目录
 
@@ -81,8 +96,11 @@ filebell/
 ├── protocol/         Protocol.h：内核 ↔ 用户态消息结构（PROTECT 用）
 ├── service/          Rust 后台服务：ETW 采集 / 匹配 / 日志 / 管道推送
 ├── ui/               Rust：原生 Win32 托盘（常驻）+ Slint 主窗口（独立进程，按需启动）
-├── scripts/          构建、安装、卸载脚本
+├── tools/kernel-setup/  独立自签名内核驱动安装 / 卸载工具（源码）
+├── installer/        Inno Setup 6 安装脚本
+├── scripts/          构建、打包、安装、卸载、虚拟机部署脚本
 ├── docs/             文档（架构 / 观察模式 / 构建 / 协议），索引见 docs/README.md
+├── .github/workflows/  CI 与 tag 发布流水线
 └── CHANGELOG.md      版本变更记录
 ```
 
@@ -105,6 +123,12 @@ cargo build --release --manifest-path ui\Cargo.toml
 ```
 
 详细步骤与排错见 [docs/BUILD.md](docs/BUILD.md)。
+
+## 开发与发布
+
+- **CI**：[.github/workflows/ci.yml](.github/workflows/ci.yml)，推送 `main` 或提交 PR 时触发，在 `windows-2022` 上校验脚本语法、跑 service / ui 单元测试、构建 release 产物。驱动需要 WDK，不在 CI 编译。
+- **发布**：推送版本标签（如 `0.1.0`，不带 `v` 前缀）触发 [.github/workflows/release.yml](.github/workflows/release.yml)。流水线先校验标签与三处 `Cargo.toml` 版本、[CHANGELOG.md](CHANGELOG.md) 条目一致，再构建安装包与免安装 zip，生成 `SHA256SUMS.txt` 并创建 GitHub Release。
+- **本地完整出包**（含未签名驱动与内核工具）：`.\scripts\package-release.ps1 -Version 0.1.0`，需要 VS2022 + WDK + Inno Setup 6。
 
 ## 观察模式的边界
 
