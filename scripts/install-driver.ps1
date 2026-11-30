@@ -1,4 +1,4 @@
-#Requires -RunAsAdministrator
+﻿#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
     安装并加载 FileBell 驱动（开发用，未签名）。
@@ -39,6 +39,8 @@ if ($testsigning -notmatch 'testsigning\s+Yes') {
     Write-Warning '当前未开启 testsigning。未签名驱动加载会失败：先执行 bcdedit /set testsigning on 并重启（同时需关闭 Secure Boot）。'
 }
 
+& fltmc.exe unload $serviceName 2>$null | Out-Null
+
 $target = Join-Path $env:SystemRoot 'System32\drivers\FileBell.sys'
 Copy-Item $source $target -Force
 Write-Host "已复制驱动到 $target"
@@ -67,7 +69,6 @@ New-Item -Path $instanceKey -Force | Out-Null
 New-ItemProperty -Path $instanceKey -Name Altitude -Value $altitude -Force | Out-Null
 New-ItemProperty -Path $instanceKey -Name Flags -PropertyType DWord -Value 0 -Force | Out-Null
 
-& fltmc.exe unload $serviceName 2>$null | Out-Null
 & fltmc.exe load $serviceName
 if ($LASTEXITCODE -ne 0) {
     throw 'fltmc load 失败。检查 testsigning、Secure Boot 与驱动签名状态。'

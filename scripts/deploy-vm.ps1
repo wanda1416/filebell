@@ -1,19 +1,23 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     通过 SSH/SCP 将本地构建的驱动与用户态产物推送到测试虚拟机并重新加载 FileBell。
 #>
 [CmdletBinding()]
 param(
-    [string]$Remote = 'wanda@192.168.110.128',
-    [string]$IdentityFile = 'C:/Users/wanghui/.ssh/id_rsa',
+    [string]$Remote = $env:FILEBELL_VM_REMOTE,
+    [string]$IdentityFile = (Join-Path $HOME '.ssh\id_rsa'),
     [switch]$Regression,
+    [switch]$SmokeTest,
     [switch]$CheckLogs,
     [switch]$DumpAudits,
     [switch]$TestRelease
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $Remote) {
+    throw '请通过 -Remote <user@host> 或环境变量 FILEBELL_VM_REMOTE 指定测试虚拟机地址'
+}
 $root = Split-Path -Parent $PSScriptRoot
 $ssh = 'C:\Program Files\Git\usr\bin\ssh.exe'
 $scp = 'C:\Program Files\Git\usr\bin\scp.exe'
@@ -116,14 +120,13 @@ foreach ($a in $resp.data) {
 }
 
 if ($CheckLogs) {
-if ($CheckLogs) {
     & $ssh -i $IdentityFile -o BatchMode=yes $Remote 'powershell -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; sc.exe qc FileBell; Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\FileBell -ErrorAction SilentlyContinue; Get-AuthenticodeSignature C:\Windows\System32\drivers\FileBell.sys -ErrorAction SilentlyContinue | Format-List Status,StatusMessage,SignerCertificate; fltmc load FileBell"'
     exit 0
 }
-    & $ssh -i $IdentityFile -o BatchMode=yes $Remote 'mkdir filebell-staging' | Out-Null
-    & $scp -i $IdentityFile -o BatchMode=yes $sys $svc $ui $win "${Remote}:filebell-staging/"
-    if ($LASTEXITCODE -ne 0) { throw "scp 上传失败（exit $LASTEXITCODE）" }
-}
+
+& $ssh -i $IdentityFile -o BatchMode=yes $Remote 'if not exist filebell-staging mkdir filebell-staging' | Out-Null
+& $scp -i $IdentityFile -o BatchMode=yes $sys $svc $ui $win "${Remote}:filebell-staging/"
+if ($LASTEXITCODE -ne 0) { throw "scp 上传失败（exit $LASTEXITCODE）" }
 
 $deployScript = @'
 Get-Process filebell* -ErrorAction SilentlyContinue | Stop-Process -Force

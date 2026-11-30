@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     构建 FileBell Minifilter 驱动。需要 Visual Studio 2022 + WDK。
@@ -47,7 +47,7 @@ if (-not $toolset) {
 
 Write-Host "==> MSBuild: $msbuild" -ForegroundColor Cyan
 Write-Host "==> 配置: $Configuration|x64" -ForegroundColor Cyan
-& $msbuild (Join-Path $root 'FileBell.sln') "/p:Configuration=$Configuration" '/p:Platform=x64' /m
+& $msbuild (Join-Path $root 'FileBell.sln') "/p:Configuration=$Configuration" '/p:Platform=x64' '/p:PreferredToolArchitecture=x64' /m
 if ($LASTEXITCODE -ne 0) {
     throw "驱动构建失败（exit $LASTEXITCODE）"
 }

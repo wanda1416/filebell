@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     一键构建 Filebell 发行产物：
@@ -28,7 +28,7 @@ if (-not $SkipDriverBuild) {
     if (-not (Test-Path $msbuild)) {
         throw "未找到 MSBuild：$msbuild"
     }
-    & $msbuild (Join-Path $root 'FileBell.sln') /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:TrackFileAccess=false /m /nologo /v:minimal
+    & $msbuild (Join-Path $root 'FileBell.sln') /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:TrackFileAccess=false /m /nologo /v:minimal
     if ($LASTEXITCODE -ne 0) {
         throw "驱动编译失败（exit $LASTEXITCODE）"
     }

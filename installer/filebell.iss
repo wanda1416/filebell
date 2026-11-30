@@ -50,8 +50,8 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: 
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-; 注册并启动后台 Windows 服务（LocalSystem，开机自启）
-Filename: "{sys}\sc.exe"; Parameters: "create {#ServiceName} binPath= ""\""{app}\filebell-service.exe\"""" start= auto DisplayName= ""Filebell Background Service"""; Flags: runhidden waituntilterminated
+; 注册或更新后台 Windows 服务（LocalSystem，开机自启；覆盖安装时更新 binPath）
+Filename: "{sys}\cmd.exe"; Parameters: "/C sc.exe query {#ServiceName} >nul 2>&1 && sc.exe config {#ServiceName} binPath= ""\""{app}\filebell-service.exe\"""" start= auto DisplayName= ""Filebell Background Service"" || sc.exe create {#ServiceName} binPath= ""\""{app}\filebell-service.exe\"""" start= auto DisplayName= ""Filebell Background Service"""; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "description {#ServiceName} ""Filebell protected folder monitor and access gate service."""; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "failure {#ServiceName} reset= 86400 actions= restart/5000/restart/10000/none/0"; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "start {#ServiceName}"; Flags: runhidden waituntilterminated
@@ -59,8 +59,8 @@ Filename: "{sys}\sc.exe"; Parameters: "start {#ServiceName}"; Flags: runhidden w
 ; 可选：创建高权限开机自启计划任务（登录后静默最小化到托盘，免二次 UAC）
 Filename: "{sys}\schtasks.exe"; Parameters: "/Create /F /TN ""{#TaskName}"" /TR ""\""{app}\{#AppExeName}\"" --minimized"" /SC ONLOGON /RL HIGHEST"; Flags: runhidden waituntilterminated; Tasks: autostart
 
-; 安装完成后立即启动 Filebell（默认打开主窗口）
-Filename: "{app}\{#AppExeName}"; Description: "Launch Filebell now"; Flags: nowait postinstall skipifsilent
+; 安装完成后立即以原登录用户身份启动 Filebell（默认打开主窗口）
+Filename: "{app}\{#AppExeName}"; Description: "Launch Filebell now"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM filebell.exe /IM filebell-window.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillFilebellUI"
@@ -75,6 +75,7 @@ var
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM filebell.exe /IM filebell-window.exe /IM filebell-ui.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(1500);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM filebell-service.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(400);
 end;

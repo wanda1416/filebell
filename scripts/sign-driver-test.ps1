@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     为开发测试虚拟机生成自签名测试证书，并对 FileBell.sys 执行测试签名。
@@ -42,8 +42,8 @@ New-Item -ItemType Directory -Force $certDir | Out-Null
 $cerPath = Join-Path $certDir 'filebell-local-selfsigned.cer'
 Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null
 
-Write-Host "==> 使用 signtool 签名 $sys" -ForegroundColor Cyan
-& $signtool sign /v /s My /n 'FileBell Test Driver' /fd SHA256 $sys
+Write-Host "==> 使用 signtool 签名 $sys ($($cert.Thumbprint))" -ForegroundColor Cyan
+& $signtool sign /v /s My /sha1 $cert.Thumbprint /fd SHA256 $sys
 if ($LASTEXITCODE -ne 0) {
     throw "signtool 签名失败（exit $LASTEXITCODE）"
 }
