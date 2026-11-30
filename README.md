@@ -1,66 +1,68 @@
-# Filebell · 文件门铃
+# Filebell
+
+**English** | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/wanda1416/filebell/actions/workflows/ci.yml/badge.svg)](https://github.com/wanda1416/filebell/actions/workflows/ci.yml)
 [![Release](https://github.com/wanda1416/filebell/actions/workflows/release.yml/badge.svg)](https://github.com/wanda1416/filebell/actions/workflows/release.yml)
 
-<img src="assets/logo/filebell-logo-256.png" width="96" height="96" alt="Filebell 图标" align="right">
+<img src="assets/logo/filebell-logo-256.png" width="96" height="96" alt="Filebell icon" align="right">
 
-> 受保护目录的访问门铃：谁想打开你的敏感文件，先按一下门铃。
+> A doorbell for protected folders: when something tries to open your sensitive files, it rings first.
 >
-> 给协作者 / Agent 的项目契约、上手入口、进度与踩坑记录见 [AGENTS.md](AGENTS.md)（克隆到任何工作区都自带）。
+> The project contract, onboarding notes, progress and lessons for collaborators and agents live in [AGENTS.md](AGENTS.md) (written in Chinese).
 
-Filebell 是 Windows 11 x64 的本地文件访问提示工具。它不查毒、不承诺安全边界，只解决两件事：**无意识的批量扫描**，以及**水平不行的顺手牵羊**。
+Filebell is a local file-access notifier for Windows 11 x64. It is not antivirus software and does not claim to be a security boundary. It solves two narrower problems: **unintentional bulk scanning** and **low-effort snooping**.
 
-两种工作方式：
+Two operating modes:
 
-| 模式 | 机制 | 是否拦截 | 状态 |
+| Mode | Mechanism | Blocks access? | Status |
 |---|---|---|---|
-| **观察模式（OBSERVE）** | 用户态 ETW 实时读取文件 Create 事件，命中后写审计库 + 托盘气泡 | **否，仅提示** | 已实现，默认模式 |
-| 审批模式（PROTECT） | Minifilter 驱动挂起请求，用户决定后放行 | 是 | 实验预览：驱动 v3 与原生 Win32 审批弹窗已实现，不随安装包分发；用本地生成的 `Filebell-KernelMode-Setup-<版本>-x64.exe` 安装后开机自动加载（生成方式见 [docs/BUILD.md](docs/BUILD.md)） |
+| **Observe (OBSERVE)** | User-mode ETW reads file Create events in real time; matches are written to the audit database and shown as a tray balloon | **No, alert only** | Implemented, default mode |
+| Approve (PROTECT) | A minifilter driver suspends requests until the user decides | Yes | Experimental preview: driver v3 and the native Win32 approval dialog are implemented, but are not shipped with the installer. Build `Filebell-KernelMode-Setup-<version>-x64.exe` locally, install it, and the driver loads automatically at boot (see [docs/BUILD.md](docs/BUILD.md)) |
 
-观察模式不加载驱动、不注入、不改任何进程，事件到达时访问已经发生，因此**不可能卡住应用**，也不存在「驱动异常导致全面拒绝」的风险。
+Observe mode does not load a driver, inject into processes, or modify any process. By the time an event arrives, the access has already happened, so it **cannot hang applications** and cannot cause a system-wide deny due to a driver failure.
 
-## 当前状态
+## Status
 
-| 里程碑 | 内容 | 状态 |
+| Milestone | Description | Status |
 |---|---|---|
-| OBSERVE（v0.1.0） | ETW 文件 + 进程链采集、真正执行者（Python/脚本）识别、SQLite 策略审计、控制管道热生效、四页 Slint UI | 已完成，单元测试与 release 构建通过 |
-| PROTECT-M1 | 硬编码保护 `C:\FileBellTest`，命中返回 `STATUS_ACCESS_DENIED` | 已编译出未签名的 `FileBell.sys`（观察模式不加载） |
-| PROTECT-M2 | `\FileBellPort` 通信端口、协议 v2/v3、动态目录同步、原生 Win32 倒计时审批弹窗 | 已实现（不随发行包分发；经 kernel-setup 安装后开机自动加载，需本地测试签名） |
-| PROTECT-M3 | 协议 v3（OS 原语化、通配符过滤、排除目录、Fast-Path 缓存、`FileEndOfFileInformation` 截断拦截） | 已实现（非杀软边界：不做反恶意绕过，专注文件内容读写删与改名） |
+| OBSERVE (v0.1.0) | ETW file and process-chain capture, real actor resolution (Python/scripts), SQLite policy and audit, hot-reload control pipe, four-page Slint UI | Done; unit tests and release build pass |
+| PROTECT-M1 | Hard-coded protection for `C:\FileBellTest`, returns `STATUS_ACCESS_DENIED` | Unsigned `FileBell.sys` builds (not loaded in observe mode) |
+| PROTECT-M2 | `\FileBellPort` communication port, protocol v2/v3, dynamic directory sync, native Win32 countdown approval dialog | Implemented; not shipped in release packages. The kernel-setup tool installs it and it auto-loads at boot (test signing required) |
+| PROTECT-M3 | Protocol v3 (OS primitives, wildcard filters, excluded directories, fast-path cache, `FileEndOfFileInformation` truncation interception) | Implemented; explicitly non-AV scope, no anti-malware bypass resistance |
 
-## 安装（发行版）
+## Install (release builds)
 
-从 [Releases](https://github.com/wanda1416/filebell/releases) 下载，三种产物：
+Download from [Releases](https://github.com/wanda1416/filebell/releases). Three artifacts are published:
 
-| 产物 | 说明 |
+| Artifact | Description |
 |---|---|
-| `Filebell-Setup-<版本>-x64.exe` | Inno Setup 安装包（推荐）：默认观察模式，安装时注册并启动 `FileBellService`，可选创建高权限开机自启计划任务 |
-| `Filebell-v<版本>-win64.zip` | 免安装版：解压后双击 `filebell.exe` 即可，文档随包附带 |
-| `SHA256SUMS.txt` | 上述产物的 SHA256 校验和 |
+| `Filebell-Setup-<version>-x64.exe` | Inno Setup installer (recommended): observe mode by default, registers and starts `FileBellService`, optionally creates an elevated logon task |
+| `Filebell-v<version>-win64.zip` | Portable build: unzip and run `filebell.exe`, documentation included |
+| `SHA256SUMS.txt` | SHA256 checksums for the artifacts above |
 
-发行包只含**用户态观察模式**。PROTECT 内核模式需要本地编译未签名驱动，只在测试签名环境加载，不随发行包分发，步骤见 [docs/BUILD.md](docs/BUILD.md)。内核安装工具也不随 Release 发布，需本地执行 `.\scripts\package-release.ps1 -Version 0.1.0` 生成到 `dist\release\`。
+Release packages contain **user-mode observe mode only**. PROTECT requires building the unsigned driver locally and loading it in a test-signing environment; it is not shipped. See [docs/BUILD.md](docs/BUILD.md). The kernel installer is also not published in Releases; generate it locally with `.\scripts\package-release.ps1 -Version 0.1.0` into `dist\release\`.
 
-> 安装过内核驱动的机器，卸载主程序前建议先运行 `Filebell-KernelMode-Setup --uninstall`；安装包卸载时也会尝试停止并删除 `FileBell` 驱动服务，避免出现「驱动仍开机加载、用户态服务已删除」的状态。
+> If a machine has the kernel driver installed, run `Filebell-KernelMode-Setup --uninstall` before uninstalling the main application. The installer also attempts to stop and remove the `FileBell` driver service on uninstall, so the driver does not keep loading at boot after the user-mode service is gone.
 
-## 快速开始（观察模式）
+## Quick start (observe mode)
 
-前置条件：Windows 11 x64、Rust 1.85+。**ETW 需要管理员权限**；托盘程序用普通权限即可。
+Prerequisites: Windows 11 x64 and Rust 1.85+. **ETW requires administrator privileges**; the tray runs as a normal user.
 
 ```powershell
 cargo build --release --manifest-path service\Cargo.toml
 cargo build --release --manifest-path ui\Cargo.toml
 
-# 一步启动（脚本会把三个 exe 汇总到 dist\，托盘自动拉起服务）
+# One-step start: collects the three executables into dist\, then launches the tray and service
 .\scripts\build.ps1
 .\dist\filebell.exe
 
-# 或分开运行
-.\dist\filebell.exe                          # 托盘（主入口）
-.\dist\filebell-service.exe --console        # 服务（管理员）
+# Or run components separately
+.\dist\filebell.exe                          # tray (main entry point)
+.\dist\filebell-service.exe --console        # service (administrator)
 ```
 
-首次启动会自动初始化 `%ProgramData%\Filebell\filebell.db`（若存在旧 `config.ini` 则自动迁移），默认保护 `C:\FileBellTest`（支持按目录配置通配符如 `*.env;*.pem` 只关注特定文件，以及全局排除目录与 `%ProgramData%\Filebell\kernel-config.json` 热加载）。造一个文件验证：
+On first run, Filebell initializes `%ProgramData%\Filebell\filebell.db` (and migrates a legacy `config.ini` if present). The default protected directory is `C:\FileBellTest`; per-directory wildcards such as `*.env;*.pem`, global excluded directories, and `%ProgramData%\Filebell\kernel-config.json` hot reload are supported. Create a file to verify:
 
 ```powershell
 New-Item -ItemType Directory -Force C:\FileBellTest | Out-Null
@@ -68,83 +70,83 @@ Set-Content C:\FileBellTest\secret.txt 'bell'
 Get-Content C:\FileBellTest\secret.txt
 ```
 
-预期：托盘弹出气泡「xxx 打开了 C:\FileBellTest\secret.txt（仅提示，未阻止访问）」，同时写入
-`%ProgramData%\Filebell\logs\alerts-YYYYMMDD.csv`。文件本身照常读出。
+Expected: a tray balloon saying “xxx opened C:\FileBellTest\secret.txt (alert only, access not blocked)”, plus a new row in
+`%ProgramData%\Filebell\logs\alerts-YYYYMMDD.csv`. The file itself is still read normally.
 
-托盘图标常驻（资源管理器重启后会自动重新添加），右键菜单：**打开主窗口 / 使用提示 / 打开日志目录 / 关于 / 退出**；启动时也会弹一次「仅提示，不拦截」的说明气泡。
+The tray stays resident and re-adds its icon after Explorer restarts. Its context menu contains **Open main window / Usage tips / Open log directory / About / Exit**; it also shows a one-time “alert only, no blocking” balloon at startup.
 
-托盘与主窗口是两个进程：`filebell.exe` 是纯原生 Win32 托盘主入口，常驻时内存很低；点「打开主窗口」才启动 `filebell-window.exe`（Slint 界面），关闭窗口即退出该进程，界面框架占用的内存随之释放，托盘继续常驻。
+The tray and the main window are separate processes: `filebell.exe` is a pure native Win32 tray entry point with a small resident footprint. Clicking “Open main window” launches `filebell-window.exe` (Slint UI); closing the window exits that process and releases the UI framework memory while the tray keeps running.
 
-主窗口四页：**受保护目录**（目录卡片列表 + 详情，添加/编辑走独立弹层，路径用系统文件夹选择器）、**行为审计**（多维筛选、时间明细/按执行者聚合双视图、调用链详情、导出 CSV）、**概览**（服务与驱动状态、今日命中统计）、**全局设置**（解释器名单、忽略进程、日志保留策略）。目录与规则变更经控制管道交给后台服务校验并**热生效**，无需重启。
+The main window has four pages: **Protected directories** (directory cards with details; add/edit in a separate modal, using the system folder picker), **Audit** (multi-dimensional filters, timeline and grouped-by-actor views, call-chain details, CSV export), **Overview** (service and driver status, today's match count), and **Global settings** (interpreter allowlist, ignored processes, log retention). Directory and rule changes go through the control pipe, are validated by the service, and apply **without a restart**.
 
-版本变更见 [CHANGELOG.md](CHANGELOG.md)，全部文档见 [docs/](docs/README.md)。
+See [CHANGELOG.md](CHANGELOG.md) for version history and [docs/](docs/README.md) for all documentation (currently in Chinese).
 
-也可以用 Windows 服务方式安装后常驻（管理员，注意服务名用 `FileBellService`，与内核驱动名 `FileBell` 区分）：
+To install as a Windows service instead (administrator; note the service name `FileBellService` differs from the kernel driver name `FileBell`):
 
 ```powershell
 sc.exe create FileBellService binPath= "C:\path\to\filebell-service.exe" start= auto
 sc.exe start FileBellService
 ```
 
-配置项、权限与限制见 [docs/OBSERVE.md](docs/OBSERVE.md)。v0.1.0 起配置与审计存于 `%ProgramData%\Filebell\filebell.db`（SQLite），旧 `config.ini` 会自动迁移。
+Configuration, permissions and limitations are documented in [docs/OBSERVE.md](docs/OBSERVE.md). Since v0.1.0, configuration and audit data live in `%ProgramData%\Filebell\filebell.db` (SQLite); a legacy `config.ini` is migrated automatically.
 
-## 目录
+## Repository layout
 
 ```text
 filebell/
-├── driver/           Minifilter 驱动（PROTECT 模式用，不随发行包分发）
+├── driver/           Minifilter driver (PROTECT mode; not shipped)
 │   ├── include/      FileBell.h
 │   ├── src/          Driver.c · PreCreate.c · PathMatcher.c · PolicyCache.c
-│   ├── FileBell.inf  安装信息
+│   ├── FileBell.inf  Installation metadata
 │   └── FileBell.vcxproj
-├── protocol/         Protocol.h：内核 ↔ 用户态消息结构（PROTECT 用）
-├── service/          Rust 后台服务：ETW 采集 / 匹配 / 日志 / 管道推送
-├── ui/               Rust：原生 Win32 托盘（常驻）+ Slint 主窗口（独立进程，按需启动）
-├── tools/kernel-setup/  独立自签名内核驱动安装 / 卸载工具（源码）
-├── installer/        Inno Setup 6 安装脚本
-├── scripts/          构建、打包、安装、卸载、虚拟机部署脚本
-├── docs/             文档（架构 / 观察模式 / 构建 / 协议），索引见 docs/README.md
-├── .github/workflows/  CI 与 tag 发布流水线
-└── CHANGELOG.md      版本变更记录
+├── protocol/         Protocol.h: kernel ↔ user-mode message structures (PROTECT)
+├── service/          Rust background service: ETW capture / matching / logging / pipe delivery
+├── ui/               Rust: native Win32 tray (resident) + Slint main window (separate process, on demand)
+├── tools/kernel-setup/  Standalone self-signed kernel driver install/uninstall tool (source)
+├── installer/        Inno Setup 6 script
+├── scripts/          Build, packaging, install, uninstall and VM deployment scripts
+├── docs/             Documentation (architecture / observe mode / build / protocol); index in docs/README.md
+├── .github/workflows/  CI and tag-based release pipelines
+└── CHANGELOG.md      Version history
 ```
 
-## 构建
+## Build
 
-前置条件：
+Prerequisites:
 
-- Visual Studio 2022（C++ 桌面开发工作负载）
+- Visual Studio 2022 with the C++ desktop development workload
 - Windows SDK 10.0.26100
-- WDK for Windows 11（只有编译驱动时需要，已安装）
-- Rust 1.85+（`rustup default stable-x86_64-pc-windows-msvc`）
+- WDK for Windows 11 (only needed to build the driver; already installed on the development machine)
+- Rust 1.85+ (`rustup default stable-x86_64-pc-windows-msvc`)
 
 ```powershell
-# 用户态（观察模式）
+# User mode (observe)
 cargo build --release --manifest-path service\Cargo.toml
 cargo build --release --manifest-path ui\Cargo.toml
 
-# 驱动（PROTECT 模式，需 WDK）
+# Driver (PROTECT mode; requires WDK)
 .\scripts\build-driver.ps1
 ```
 
-详细步骤与排错见 [docs/BUILD.md](docs/BUILD.md)。
+Detailed steps and troubleshooting are in [docs/BUILD.md](docs/BUILD.md).
 
-## 开发与发布
+## Development and releases
 
-- **CI**：[.github/workflows/ci.yml](.github/workflows/ci.yml)，推送 `main` 或提交 PR 时触发，在 `windows-2022` 上校验脚本语法、跑 service / ui 单元测试、构建 release 产物。驱动需要 WDK，不在 CI 编译。
-- **发布**：推送版本标签（如 `0.1.0`，不带 `v` 前缀）触发 [.github/workflows/release.yml](.github/workflows/release.yml)。流水线先校验标签与三处 `Cargo.toml` 版本、[CHANGELOG.md](CHANGELOG.md) 条目一致，再构建安装包与免安装 zip，生成 `SHA256SUMS.txt` 并创建 GitHub Release。
-- **本地完整出包**（含未签名驱动与内核工具）：`.\scripts\package-release.ps1 -Version 0.1.0`，需要 VS2022 + WDK + Inno Setup 6。
+- **CI**: [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on pushes to `main` and on pull requests. On `windows-2022` it checks PowerShell syntax, runs the service and UI unit tests, and builds release binaries. The driver requires WDK and is not built in CI.
+- **Release**: pushing a version tag such as `0.1.0` (no `v` prefix) triggers [.github/workflows/release.yml](.github/workflows/release.yml). The pipeline validates the tag against the three `Cargo.toml` versions and the matching [CHANGELOG.md](CHANGELOG.md) entry, then builds the installer and portable zip, generates `SHA256SUMS.txt`, and creates a GitHub Release.
+- **Full local packaging** (including the unsigned driver and kernel tool): `.\scripts\package-release.ps1 -Version 0.1.0`; requires VS2022, WDK and Inno Setup 6.
 
-## 观察模式的边界
+## Observe-mode boundaries
 
-- 只提示，不阻止：命中后文件已经被打开，Filebell 不会、也无法撤销这次访问。
-- 可见范围是全系统的 Create 事件：服务能在内存里看到所有进程打开的路径，只是按配置过滤后不记录、不提示。日志只写命中项。
-- 高 I/O 时 ETW 可能丢事件（服务停止时会打印丢失数量），提示可能不完整。
-- Create 事件不带 `DesiredAccess`，无法区分「只列出」和「真正读取」。
-- 服务未运行时没有提示；这是纯观察，不存在 fail-closed。
-- 目录打开不提示，避免资源管理器刷屏。
+- Alerts only, never blocks: by the time a match is reported, the file has already been opened. Filebell cannot undo that access.
+- Visibility covers system-wide Create events: the service can see paths opened by any process in memory, but only configured matches are logged or reported. Logs contain matches only.
+- Under heavy I/O, ETW may drop events (the dropped count is printed when the service stops), so alerts may be incomplete.
+- Create events do not carry `DesiredAccess`, so Filebell cannot distinguish “listed” from “actually read”.
+- If the service is not running, there are no alerts. This is pure observation; there is no fail-closed behavior.
+- Opening a directory itself does not trigger an alert, to avoid Explorer noise.
 
-审批模式（PROTECT）的设计边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the PROTECT mode design boundaries.
 
-## 许可
+## License
 
-基于 [MIT License](LICENSE) 开源。
+Open source under the [MIT License](LICENSE).

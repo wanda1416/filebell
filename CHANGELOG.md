@@ -1,6 +1,12 @@
 # Filebell 变更记录
 
-格式参考 [Keep a Changelog](https://keepachangelog.com/)。项目尚未正式发布，版本号统一为 0.1.0。
+格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循语义化版本；当前最新发布为 0.1.0。
+
+## [未发布]
+
+### 新增
+
+- README 默认改为英文，新增中文版 `README.zh-CN.md`；免安装 zip 同步附带双语 README。
 
 ## [0.1.0] - 2026-12-01
 

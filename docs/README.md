@@ -5,7 +5,7 @@
 | 文档 | 内容 | 谁该读 |
 |---|---|---|
 | [AGENTS.md](../AGENTS.md) | 项目契约、上手入口、当前进度、关键决策与踩坑 | **协作者 / Agent 先读这个** |
-| [README.md](../README.md) | 项目入口、快速开始、目录地图 | 所有人 |
+| [README.md](../README.md) | 项目入口、快速开始、目录地图（英文默认；中文见 [README.zh-CN.md](../README.zh-CN.md)） | 所有人 |
 | [CHANGELOG.md](../CHANGELOG.md) | 版本变更记录 | 看每个版本改了什么 |
 | [OBSERVE.md](OBSERVE.md) | 观察模式的链路、配置、权限、限制、排障 | 使用观察模式 / 排查采集问题 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 模式总览、组件关系、双进程 UI、低内存约束、PROTECT 设计边界 | 理解整体设计 / 开发 PROTECT |

@@ -150,7 +150,7 @@ jobs:
             if ((Get-Item $source).Length -le 0) { throw "构建产物为空：$source" }
             Copy-Item $source $stage -Force
           }
-          Copy-Item README.md, CHANGELOG.md, LICENSE, AGENTS.md $stage -Force
+          Copy-Item README.md, README.zh-CN.md, CHANGELOG.md, LICENSE, AGENTS.md $stage -Force
           Copy-Item docs $stage -Recurse -Force
           Copy-Item assets $stage -Recurse -Force
 
