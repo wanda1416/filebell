@@ -2,13 +2,13 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)。项目尚未正式发布，版本号统一为 0.1.0。
 
-## [0.1.0] - 2026-11-30
+## [0.1.0] - 2026-12-01
 
-首个版本：观察模式（OBSERVE）落地，新增结构化目录管理、SQLite 行为审计与热生效控制面、PROTECT-M2 内核侧能力（默认不加载），以及构建 / 打包 / CI / 发布流程。
+首个版本：观察模式（OBSERVE）落地，新增结构化目录管理、SQLite 行为审计与热生效控制面、PROTECT-M2 内核侧能力（不随主安装包分发，安装后开机自启），以及构建 / 打包 / CI / 发布流程。
 
 ### 新增
 
-- `driver/`：Minifilter 骨架（硬编码拦截 `C:\FileBellTest`）+ PROTECT-M2 通信端口 `\FileBellPort`、协议 v2、`SYNC_DIRS` 动态目录下发、读/写/删判定（默认不加载）。
+- `driver/`：Minifilter 骨架（硬编码拦截 `C:\FileBellTest`）+ PROTECT-M2 通信端口 `\FileBellPort`、协议 v2、`SYNC_DIRS` 动态目录下发、读/写/删判定（不随安装包分发，经 kernel-setup 安装后开机自启）。
 - `protocol/Protocol.h`：内核 ↔ 用户态消息结构，C 侧用 `_Static_assert` 校验包长。
 - `service/`：ETW 实时消费 `Microsoft-Windows-Kernel-File` 的 Create 事件（需管理员 / LocalSystem）。
   - TDH 按属性名取 `FileName` / `CreateOptions`，避免手写各版本 manifest 的字段偏移。
@@ -40,6 +40,8 @@
 
 ### 修复
 
+- `tools/kernel-setup` + `scripts/install-driver.ps1`：驱动服务启动类型由 `demand` 改为 `system`，安装后随开机自动加载，重启不再回落到观察模式。
+- `installer/filebell.iss`：卸载主程序时停止并删除 `FileBell` 驱动服务与 `FileBell.sys`，避免「驱动仍开机加载、用户态服务已删除」导致保护目录被持续拒绝。
 - `ui/ui/app.slint`：补齐遗漏的顶层 `HorizontalLayout` 与目录列表容器闭合括号，修复左侧导航栏与目录列表被叠压隐藏、右侧详情面板裁切的布局错乱，并为目录统计文本补齐 `overflow: elide`。
 - `ui/Cargo.toml` + `scripts/{build,deploy-vm}.ps1`：托盘主入口二进制由 `filebell-ui.exe` 改名为 `filebell.exe`，并同步加入默认忽略进程名单。
 - `service/src/paths.rs`：设备前缀按字节切片改为 `get(..)`，非 ASCII/UNC 路径切在多字节字符中间不再 panic。
@@ -58,7 +60,7 @@
 - `service/src/notify.rs`：改用有界内存通道 + 独立写线程，彻底消除同步管道写阻塞 ETW 回调线程与句柄并发关闭竞态。
 - `service/src/etw.rs`：清理残留会话改用独立属性缓冲，并为 `EtwSession` 实现 `Drop`。
 - `service/src/paths.rs`：命中未映射本地卷时按 5 秒冷却自动刷新卷表（兼容运行期热插拔 U 盘/VHD）。
-- `ui/src/main.rs`：新增 `Local\FileBellTraySingleInstance` 单实例 Mutex，防止托盘重复启动产生多图标；清理托盘图标初始化里重复写入的提示文本；「关于」版本号改为读取 `CARGO_PKG_VERSION`，并把内核模式描述改为与现状一致（审批弹窗未完成，不再宣称实时审批拦截）。
+- `ui/src/main.rs`：新增 `Local\FileBellTraySingleInstance` 单实例 Mutex，防止托盘重复启动产生多图标；清理托盘图标初始化里重复写入的提示文本；「关于」版本号改为读取 `CARGO_PKG_VERSION`，并把内核模式描述改为「实验预览、需单独安装内核工具」，避免与观察版混淆。
 - `ui/src/bin/filebell-window.rs`：开机自启计划任务改为在服务设置保存成功后再更新，避免设置保存失败但自启已被改动。
 
 ### 实测（本机 release）

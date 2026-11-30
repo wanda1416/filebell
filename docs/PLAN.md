@@ -1,6 +1,6 @@
 # Filebell v0.1 → v1.0 架构演进与执行计划
 
-> 状态：**Phase 1–3 已完成（v0.1.0）**；Phase 4（PROTECT-M2/M3 内核拦截与审批弹窗）待测试签名环境确认后实施
+> 状态：**Phase 1–3 已完成（v0.1.0）**；Phase 4（PROTECT-M2/M3 内核拦截与审批弹窗）代码已实现，待测试签名 VM 端到端验收
 > 关联文档：[ARCHITECTURE.md](ARCHITECTURE.md) · [OBSERVE.md](OBSERVE.md) · [PROTOCOL.md](PROTOCOL.md) · [AGENTS.md](../AGENTS.md)
 
 ---
@@ -11,7 +11,7 @@
 
 ### 不可妥协的工程红线
 
-1. **托盘常驻极致低内存**：`filebell-ui.exe` 保持纯原生 Win32，**不链接任何 UI 框架**，常驻内存控制在 **~9–12MB**。
+1. **托盘常驻极致低内存**：`filebell.exe` 保持纯原生 Win32，**不链接任何 UI 框架**，常驻内存控制在 **~9–12MB**。
 2. **前台 UI 绝不使用 WebView / Electron / Tauri**：`filebell-window.exe` 继续采用编译型原生界面框架 **Slint**，按需启动、关闭窗口即退出进程，界面框架内存由操作系统彻底回收。
 3. **二进制体积换部署极简**：允许 `service/` 引入 `rusqlite`（`bundled` 静态链接 SQLite，增量约 1MB），保持单文件零运行库部署；SQLite 启用低内存配置（`WAL` + `cache_size = -2000` + `synchronous = NORMAL`）。
 4. **OBSERVE 与 PROTECT 策略模型统一**：用户今天在观察模式下配置的目录列表、应用/脚本规则与行为审计结构，未来启用内核驱动后**无缝继承**，不推翻重做。
@@ -156,7 +156,7 @@ PRAGMA foreign_keys = ON;
   2. 支持「时间明细」与「按执行者聚合」双视图，点开单条查看完整命令行与父进程调用链。
   3. 支持一键导出 CSV / JSON；后台自动按天数/体积清理旧审计记录。
 - **验收标准**：
-### Phase 4：PROTECT-M2/M3 内核拦截与审批弹窗（需测试签名环境） 🟡 端口与协议 v2 已实现，审批弹窗待做
+### Phase 4：PROTECT-M2/M3 内核拦截与审批弹窗（需测试签名环境） 🟡 端口、协议与审批弹窗已实现，待 VM 端到端验收
 - **任务清单**：
   1. 修复 `driver/src/PreCreate.c` 粗粒度 fail-closed 问题，实现读写权限判定。
   2. 升级 `protocol/Protocol.h` 至 v2，实现 `FltCbdqInitialize` + `\FileBellPort` + `PsSetCreateProcessNotifyRoutineEx` + 动态目录同步。

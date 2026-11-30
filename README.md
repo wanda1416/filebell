@@ -16,7 +16,7 @@ Filebell 是 Windows 11 x64 的本地文件访问提示工具。它不查毒、�
 | 模式 | 机制 | 是否拦截 | 状态 |
 |---|---|---|---|
 | **观察模式（OBSERVE）** | 用户态 ETW 实时读取文件 Create 事件，命中后写审计库 + 托盘气泡 | **否，仅提示** | 已实现，默认模式 |
-| 审批模式（PROTECT） | Minifilter 驱动挂起请求，用户决定后放行 | 是 | 实验预览：驱动 v3 与原生 Win32 审批弹窗已实现，默认不加载、不随安装包分发 |
+| 审批模式（PROTECT） | Minifilter 驱动挂起请求，用户决定后放行 | 是 | 实验预览：驱动 v3 与原生 Win32 审批弹窗已实现，不随安装包分发；用本地生成的 `Filebell-KernelMode-Setup-<版本>-x64.exe` 安装后开机自动加载（生成方式见 [docs/BUILD.md](docs/BUILD.md)） |
 
 观察模式不加载驱动、不注入、不改任何进程，事件到达时访问已经发生，因此**不可能卡住应用**，也不存在「驱动异常导致全面拒绝」的风险。
 
@@ -26,7 +26,7 @@ Filebell 是 Windows 11 x64 的本地文件访问提示工具。它不查毒、�
 |---|---|---|
 | OBSERVE（v0.1.0） | ETW 文件 + 进程链采集、真正执行者（Python/脚本）识别、SQLite 策略审计、控制管道热生效、四页 Slint UI | 已完成，单元测试与 release 构建通过 |
 | PROTECT-M1 | 硬编码保护 `C:\FileBellTest`，命中返回 `STATUS_ACCESS_DENIED` | 已编译出未签名的 `FileBell.sys`（观察模式不加载） |
-| PROTECT-M2 | `\FileBellPort` 通信端口、协议 v2/v3、动态目录同步、原生 Win32 倒计时审批弹窗 | 已实现（默认不加载、不随发行包分发，需本地测试签名） |
+| PROTECT-M2 | `\FileBellPort` 通信端口、协议 v2/v3、动态目录同步、原生 Win32 倒计时审批弹窗 | 已实现（不随发行包分发；经 kernel-setup 安装后开机自动加载，需本地测试签名） |
 | PROTECT-M3 | 协议 v3（OS 原语化、通配符过滤、排除目录、Fast-Path 缓存、`FileEndOfFileInformation` 截断拦截） | 已实现（非杀软边界：不做反恶意绕过，专注文件内容读写删与改名） |
 
 ## 安装（发行版）
@@ -39,7 +39,9 @@ Filebell 是 Windows 11 x64 的本地文件访问提示工具。它不查毒、�
 | `Filebell-v<版本>-win64.zip` | 免安装版：解压后双击 `filebell.exe` 即可，文档随包附带 |
 | `SHA256SUMS.txt` | 上述产物的 SHA256 校验和 |
 
-发行包只含**用户态观察模式**。PROTECT 内核模式需要本地编译未签名驱动，只在测试签名环境加载，不随发行包分发，步骤见 [docs/BUILD.md](docs/BUILD.md)。
+发行包只含**用户态观察模式**。PROTECT 内核模式需要本地编译未签名驱动，只在测试签名环境加载，不随发行包分发，步骤见 [docs/BUILD.md](docs/BUILD.md)。内核安装工具也不随 Release 发布，需本地执行 `.\scripts\package-release.ps1 -Version 0.1.0` 生成到 `dist\release\`。
+
+> 安装过内核驱动的机器，卸载主程序前建议先运行 `Filebell-KernelMode-Setup --uninstall`；安装包卸载时也会尝试停止并删除 `FileBell` 驱动服务，避免出现「驱动仍开机加载、用户态服务已删除」的状态。
 
 ## 快速开始（观察模式）
 
@@ -90,7 +92,7 @@ sc.exe start FileBellService
 
 ```text
 filebell/
-├── driver/           Minifilter 驱动（PROTECT 模式用，当前不加载）
+├── driver/           Minifilter 驱动（PROTECT 模式用，不随发行包分发）
 │   ├── include/      FileBell.h
 │   ├── src/          Driver.c · PreCreate.c · PathMatcher.c · PolicyCache.c
 │   ├── FileBell.inf  安装信息

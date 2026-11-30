@@ -15,7 +15,7 @@ filebell-service.exe
         │  4. 同进程 + 同路径 10 秒去重
         │  5. OpenProcess + QueryFullProcessImageName 取进程路径
         ├──► %ProgramData%\Filebell\logs\alerts-YYYYMMDD.csv
-        └──► \\.\pipe\filebell-alerts ──► filebell-ui.exe 托盘气泡
+        └──► \\.\pipe\filebell-alerts ──► filebell.exe 托盘气泡
                                              │ 右键「打开主窗口」
                                              └──► filebell-window.exe（Slint，关闭即退出）
 ```
@@ -26,27 +26,16 @@ filebell-service.exe
 
 ## 配置
 
-路径：`%ProgramData%\Filebell\config.ini`，UTF-8。不存在时自动生成，内容如下：
+规则、忽略进程与全局设置存放在 `%ProgramData%\Filebell\filebell.db`（SQLite，WAL），由主窗口的「受保护目录 / 全局设置」维护；变更经控制管道 `\\.\pipe\filebell-control` 交给服务校验、落盘并**热生效**，无需重启。
 
-```ini
-; mode 目前只支持 observe：命中保护目录时只提示，不阻止访问。
-mode = observe
-
-[protect]
-C:\FileBellTest
-
-[ignore_process]
-filebell-service.exe
-filebell-ui.exe
-```
-
-| 小节 | 说明 |
+| 配置项 | 说明 |
 |---|---|
-| `mode` | 只接受 `observe`。写 `protect` 会直接报错退出，避免误以为已经启用拦截。 |
-| `[protect]` | 每行一个**绝对路径**。子目录自动包含；目录本身不提示；`C:\FileBellTest2` 不会命中 `C:\FileBellTest`。 |
-| `[ignore_process]` | 按镜像文件名匹配（不区分大小写），用于忽略自己的服务/托盘或备份工具。 |
+| 受保护目录 | 绝对路径，子目录自动包含；目录本身不提示；`C:\FileBellTest2` 不会命中 `C:\FileBellTest`。 |
+| 文件规则 | 每个目录可配置通配符（如 `*.env;*.pem`），只关注特定文件。 |
+| 忽略进程 | 按镜像文件名匹配（不区分大小写），用于忽略自己的服务/托盘或备份工具。 |
+| 排除目录 | 全局排除，优先级高于目录规则。 |
 
-修改配置后重启服务生效（暂无热加载）。
+旧版 `%ProgramData%\Filebell\config.ini` 只在首次启动时读取并迁移；`--config` 参数保留用于指定旧格式配置做兼容验证。
 
 ## 运行
 
@@ -115,7 +104,7 @@ sc.exe delete FileBellService
 |---|---|
 | 启动报「启用 Microsoft-Windows-Kernel-File 失败（错误 5）」 | 没用管理员运行；改用管理员 PowerShell 或安装为服务 |
 | 有 `[ETW] 事件` 但没有命中 | 确认保护路径绝对路径拼写；用 `--verbose` 看 `未映射路径` 与 `命中` 输出 |
-| 命中但不弹气泡 | 检查 `filebell-ui.exe` 是否在运行；气泡失败不影响日志 |
+| 命中但不弹气泡 | 检查 `filebell.exe` 是否在运行；气泡失败不影响日志 |
 | 完全没有 ETW 事件 | `--verbose` 看 `ProcessTrace 返回错误`；检查是否有同名 `FileBell-Observe` 会话残留（服务启动时会自动清理） |
 | 日志目录为空 | 服务运行账户对 `%ProgramData%\Filebell\logs` 没有写权限，或从未命中 |
 

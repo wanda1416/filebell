@@ -7,7 +7,7 @@
 | 模式 | 实现位置 | 拦截 | 适用 |
 |---|---|---|---|
 | OBSERVE（默认，已实现） | `service/` ETW + `ui/` 托盘 | 否 | 只想被提醒、不能接受任何拦截风险 |
-| PROTECT（实验预览，默认不加载） | `driver/` Minifilter v3 + `service/` 端口 + `ui/` 原生审批弹窗 | 是 | 需要真正阻止未授权读写删改 |
+| PROTECT（实验预览，安装后开机自启） | `driver/` Minifilter v3 + `service/` 端口 + `ui/` 原生审批弹窗 | 是 | 需要真正阻止未授权读写删改 |
 
 两种模式共用目录边界匹配语义。OBSERVE 不加载 `driver/`，`protocol/` 的结构只在 PROTECT 使用。
 
@@ -21,7 +21,7 @@ filebell-service.exe（LocalSystem / 管理员）
         │  TDH 解码 FileName · 进程链与执行者识别 · NT 路径转盘符 · 边界匹配 · 去重
         ├──► SQLite 策略/审计库（%ProgramData%\Filebell\filebell.db）
         ├──► CSV 告警日志（%ProgramData%\Filebell\logs）
-        ├──► \\.\pipe\filebell-alerts ──► filebell-ui.exe 托盘气泡
+        ├──► \\.\pipe\filebell-alerts ──► filebell.exe 托盘气泡
         │                                  │ 右键「打开主窗口」
         │                                  └──► filebell-window.exe（Slint，关闭即退出）
         └──◄ \\.\pipe\filebell-control ◄── 主窗口：目录/规则/设置热生效、审计查询
@@ -31,7 +31,7 @@ UI 拆成两个进程，是为了让常驻部分足够轻：
 
 | 进程 | 运行时 | 生命周期 | 内存策略 |
 |---|---|---|---|
-| `filebell-ui.exe` | 原生 Win32 托盘 + 管道客户端 | 常驻 | 不链接 Slint；无窗口时不创建界面对象 |
+| `filebell.exe` | 原生 Win32 托盘 + 管道客户端 | 常驻 | 不链接 Slint；无窗口时不创建界面对象 |
 | `filebell-window.exe` | Slint 主窗口 | 按需启动，关窗即退出 | 界面框架内存随进程整体释放 |
 
 本机 release 实测：托盘常驻约 9MB，主窗口进程约 125MB，关闭窗口后立即归零（托盘内存不变）。
@@ -47,7 +47,7 @@ OBSERVE 与 PROTECT 共用同一套双进程 UI（见上一节）：
 
 ```text
 ┌──────────────────────────────┐
-│ filebell-ui.exe              │  普通用户会话 · 常驻
+│ filebell.exe              │  普通用户会话 · 常驻
 │ 原生 Win32 托盘（不含 UI 框架）│  低内存
 └──────────────┬───────────────┘
                │ 按需启动 / 关窗即退
@@ -74,7 +74,7 @@ OBSERVE 与 PROTECT 共用同一套双进程 UI（见上一节）：
 
 ## PROTECT-M1 / M2：内核链路
 
-M1 验证内核链路（硬编码前缀）；M2 已实现通信端口与协议 v2，审批弹窗待补（观察模式不需要这些）。
+M1 验证内核链路（硬编码前缀）；M2 已实现通信端口、协议 v2 与原生审批弹窗，实机验收待测试签名 VM（观察模式不需要这些）。
 
 1. `DriverEntry` 注册并启动 Minifilter。
 2. `FileBellPreCreate` 只处理用户态请求。
@@ -86,7 +86,7 @@ M1 不弹窗、不挂起、不落日志。目录本身不拦截，避免 Explore
 
 M1 只比较卷内相对路径，所以所有卷上的 `\FileBellTest` 都会被保护；M3 引入卷标识后改为按「卷 + 相对路径」生效。
 
-M3 / 协议 v3 现状（代码已实现、默认不加载）：`\FileBellPort` 通信端口（`MaxConnections=1`，按连接独立 `EX_RUNDOWN_REF`）+ 协议 v3（变长规则表、通配符过滤、`EXCLUDE` 排除目录、Fast-Path 短期缓存、`FileEndOfFileInformation` 截断拦截、`(Pid, CreateTime)` 唯一进程键）+ 服务侧 4 线程并发决策池与原生 Win32 置顶倒计时审批弹窗。非杀软定位，不做反恶意绕过。
+M3 / 协议 v3 现状（代码已实现、不随主安装包分发、kernel-setup 安装后开机自启）：`\FileBellPort` 通信端口（`MaxConnections=1`，按连接独立 `EX_RUNDOWN_REF`）+ 协议 v3（变长规则表、通配符过滤、`EXCLUDE` 排除目录、Fast-Path 短期缓存、`FileEndOfFileInformation` 截断拦截、`(Pid, CreateTime)` 唯一进程键）+ 服务侧 4 线程并发决策池与原生 Win32 置顶倒计时审批弹窗。非杀软定位，不做反恶意绕过。
 
 ## 失败策略
 

@@ -16,10 +16,10 @@
 |---|---|---|
 | OBSERVE 观察模式（v0.1.0） | ETW 文件 + 进程链采集 → 真正执行者（Python/脚本）识别 → SQLite 策略审计库 → 控制管道热生效 → 二级弹层 Slint UI | ✅ 已完成，单元测试与 release 构建通过 |
 | PROTECT-M1 | Minifilter 硬编码拦截 `C:\FileBellTest` | ✅ 已编译出未签名 `FileBell.sys`（观察模式不加载） |
-| PROTECT-M2 | `\FileBellPort` 通信端口 + 原生 Win32 审批弹窗 + 协议 v2/v3 | ✅ 已实现（默认不加载，需测试签名环境） |
+| PROTECT-M2 | `\FileBellPort` 通信端口 + 原生 Win32 审批弹窗 + 协议 v2/v3 | ✅ 已实现（不随安装包分发；经 kernel-setup 安装后开机自启，需测试签名环境） |
 | PROTECT-M3 | 协议 v3（OS 原语、通配符过滤、排除目录、Fast-Path 缓存、截断拦截） | ✅ 已实现（非杀软定位，不做反恶意绕过） |
 
-**下一步**：在测试签名 VM 上对 `FileBell.sys`（v3）执行 Driver Verifier 长稳与回归测试，随后准备发布 v0.1.0 公开观察版。
+**下一步**：发布 v0.1.0 公开观察版；`FileBell.sys`（v3）继续在测试签名 VM 执行 Driver Verifier 长稳与回归测试。
 
 开始驱动路线前需确认：未签名驱动只能在测试签名环境加载。
 
