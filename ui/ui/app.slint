@@ -4,7 +4,9 @@ export struct DirItem {
     id: int,
     name: string,
     path: string,
+    file-patterns: string,
     mode-label: string,
+    mode-tone: int,
     is-protect: bool,
     enabled: bool,
     note: string,
@@ -133,6 +135,7 @@ export component AppWindow inherits Window {
     // 导航与全局状态
     in-out property <int> page: 0; // 0=受保护目录, 1=行为审计, 2=概览, 3=全局设置
     in-out property <bool> service-online: false;
+    in-out property <bool> driver-connected: false;
     in-out property <string> status-banner: "观察模式（OBSERVE）· 仅提示，不拦截";
     in-out property <string> toast-text: "";
     in-out property <bool> toast-is-error: false;
@@ -144,6 +147,7 @@ export component AppWindow inherits Window {
     in-out property <int> selected-dir-id: -1;
     in-out property <string> selected-dir-path: "未选择目录";
     in-out property <string> selected-dir-note: "";
+    in-out property <string> selected-dir-patterns: "全部文件";
     in-out property <string> selected-dir-mode-label: "目录策略：仅观察提示";
     in-out property <bool> selected-dir-is-protect: false;
     in-out property <int> dir-detail-tab: 0; // 0=权限规则, 1=目录行为审查
@@ -154,7 +158,7 @@ export component AppWindow inherits Window {
     in-out property <int> audit-view-mode: 0; // 0=时间明细, 1=按执行者聚合
     in-out property <[string]> filter-dir-options: ["全部受保护目录"];
     in-out property <int> filter-dir-index: 0;
-    in-out property <int> filter-action-index: 0;   // 0=全部, 1=读取, 2=写入, 3=删除
+    in-out property <int> filter-action-index: 0;   // 0=全部, 1=打开, 2=读取, 3=写入, 4=删除, 5=重命名, 6=截断
     in-out property <int> filter-decision-index: 0; // 0=全部, 1=仅提示, 2=已放行, 3=已拦截
     in-out property <string> filter-query: "";
     in property <[AuditItem]> audit-rows;
@@ -176,16 +180,19 @@ export component AppWindow inherits Window {
     // 全局设置状态
     in-out property <string> set-interpreters: "";
     in-out property <string> set-ignore-processes: "";
+    in-out property <string> set-exclude-dirs: "";
     in-out property <string> set-retention-days: "30";
     in-out property <string> set-max-db-mb: "100";
     in-out property <bool> set-block-inline-always: true;
     in-out property <bool> set-ignore-win-shell-noise: true;
+    in-out property <bool> set-kernel-fast-cache: true;
     in-out property <bool> set-autostart-minimized: false;
 
     // 二级弹层 1：目录添加 / 编辑
     in-out property <bool> dir-modal-open: false;
     in-out property <string> dir-modal-title: "添加受保护文件夹";
     in-out property <string> dir-modal-path: "";
+    in-out property <string> dir-modal-patterns: "";
     in-out property <string> dir-modal-note: "";
     in-out property <int> dir-modal-mode-index: 0; // 0=observe, 1=protect
 
@@ -213,6 +220,7 @@ export component AppWindow inherits Window {
     callback open-add-rule-modal();
     callback open-edit-rule-modal(int);
     callback open-rule-from-audit(int);
+    callback pick-exe-for-rule-modal();
     callback submit-rule-modal();
     callback delete-rule(int);
 
@@ -435,7 +443,7 @@ export component AppWindow inherits Window {
                                                 }
                                                 PolicyPill {
                                                     text: dir.mode-label;
-                                                    tone: dir.is-protect ? 0 : 3;
+                                                    tone: dir.mode-tone;
                                                 }
                                                 Switch {
                                                     checked: dir.enabled;
@@ -504,7 +512,7 @@ export component AppWindow inherits Window {
                                             overflow: elide;
                                         }
                                         Text {
-                                            text: root.selected-dir-note != "" ? root.selected-dir-note : "未填写目录备注";
+                                            text: (root.selected-dir-note != "" ? root.selected-dir-note + " · " : "") + "文件筛选：" + root.selected-dir-patterns;
                                             font-size: 11px;
                                             color: #6b7280;
                                             overflow: elide;
@@ -512,7 +520,7 @@ export component AppWindow inherits Window {
                                     }
                                     PolicyPill {
                                         text: root.selected-dir-mode-label;
-                                        tone: root.selected-dir-is-protect ? 0 : 3;
+                                        tone: root.selected-dir-is-protect ? (root.driver-connected ? 0 : 1) : 3;
                                     }
                                     Button {
                                         text: "编辑目录";
@@ -736,7 +744,7 @@ export component AppWindow inherits Window {
                             }
                             ComboBox {
                                 width: 110px;
-                                model: ["全部动作", "读取", "写入", "删除"];
+                                model: ["全部动作", "打开", "读取", "写入", "删除", "重命名", "截断"];
                                 current-index <=> root.filter-action-index;
                                 selected => { root.apply-audit-filters(); }
                             }
@@ -1048,6 +1056,12 @@ export component AppWindow inherits Window {
                                 LineEdit { text <=> root.set-ignore-processes; }
                             }
 
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text { text: "全局排除目录（英文逗号分隔绝对路径，如 D:\\Projects\\node_modules）"; font-size: 12px; font-weight: 600; color: #374151; }
+                                LineEdit { text <=> root.set-exclude-dirs; }
+                            }
+
                             HorizontalLayout {
                                 spacing: 16px;
                                 VerticalLayout {
@@ -1072,6 +1086,11 @@ export component AppWindow inherits Window {
                             CheckBox {
                                 text: "自动放行 Windows 外壳常规探测（explorer.exe 探测 desktop.ini / folder.jpg / folder.gif / thumbs.db 等）";
                                 checked <=> root.set-ignore-win-shell-noise;
+                            }
+
+                            CheckBox {
+                                text: "启用内核 Fast-Path 短期决策缓存（减少重复文件打开 IPC；高级规则可通过 %ProgramData%\\Filebell\\kernel-config.json 热加载）";
+                                checked <=> root.set-kernel-fast-cache;
                             }
 
                             CheckBox {
@@ -1119,7 +1138,7 @@ export component AppWindow inherits Window {
 
         Rectangle {
             width: 500px;
-            height: 320px;
+            height: 385px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: #ffffff;
@@ -1152,6 +1171,15 @@ export component AppWindow inherits Window {
                             text: "浏览...";
                             clicked => { root.pick-folder-for-modal(); }
                         }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "仅关注特定文件（可选，留空监控全部）"; font-size: 12px; color: #4b5563; }
+                    LineEdit {
+                        placeholder-text: "支持通配符，分号分隔，例如：*.env;*.pem;*.docx";
+                        text <=> root.dir-modal-patterns;
                     }
                 }
 
@@ -1240,9 +1268,17 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     spacing: 4px;
                     Text { text: "主程序路径"; font-size: 12px; color: #4b5563; }
-                    LineEdit {
-                        placeholder-text: "例如：C:\\Python312\\python.exe";
-                        text <=> root.rule-modal-exe;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "例如：C:\\Python312\\python.exe";
+                            text <=> root.rule-modal-exe;
+                        }
+                        Button {
+                            text: "浏览...";
+                            clicked => { root.pick-exe-for-rule-modal(); }
+                        }
                     }
                 }
 

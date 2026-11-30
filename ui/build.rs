@@ -1,58 +1,90 @@
+use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
     slint_build::compile("ui/app.slint").expect("Slint UI 编译失败");
-    embed_icon();
+    println!("cargo:rerun-if-changed=../assets/logo/filebell.ico");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_windows_icon();
+    }
 }
 
-/// 把 assets/logo/filebell.ico 编进 exe 的资源段，资源管理器里才不是默认空白图标。
-/// 用系统的 rc.exe 直接编译，避免为一个图标引入额外构建依赖。
-fn embed_icon() {
-    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let icon = manifest.join("../assets/logo/filebell.ico");
-    if !icon.exists() {
-        println!("cargo:warning=未找到图标 {}，跳过 exe 图标嵌入", icon.display());
-        return;
-    }
-    println!("cargo:rerun-if-changed={}", icon.display());
-
-    let Some(rc_exe) = find_rc() else {
-        println!("cargo:warning=未找到 Windows SDK rc.exe，跳过 exe 图标嵌入");
+fn embed_windows_icon() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let ico_path = manifest_dir.join("../assets/logo/filebell.ico");
+    let Ok(ico_abs) = fs::canonicalize(&ico_path) else {
+        println!(
+            "cargo:warning=未找到图标文件 {}，跳过 PE 图标嵌入",
+            ico_path.display()
+        );
         return;
     };
 
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let rc_file = out_dir.join("filebell.rc");
-    let res_file = out_dir.join("filebell.res");
-    let icon_literal = icon.to_string_lossy().replace('\\', "\\\\");
-    std::fs::write(&rc_file, format!("1 ICON \"{icon_literal}\"\n")).expect("写入 filebell.rc 失败");
+    // canonicalize 在 Windows 上带 \\?\ 前缀，rc.exe 不识别该前缀
+    let ico_str = ico_abs.to_string_lossy();
+    let ico_clean = ico_str.strip_prefix(r"\\?\").unwrap_or(&ico_str);
+    let ico_escaped = ico_clean.replace('\\', "\\\\");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let rc_path = out_dir.join("filebell.rc");
+    let res_path = out_dir.join("filebell.res");
+
+    let rc_content = format!("1 ICON \"{ico_escaped}\"\r\n");
+    if let Err(e) = fs::write(&rc_path, rc_content) {
+        println!("cargo:warning=写入资源脚本失败：{e}");
+        return;
+    }
+
+    let Some(rc_exe) = find_rc_exe() else {
+        println!("cargo:warning=未找到 Windows SDK rc.exe，跳过 PE 图标嵌入");
+        return;
+    };
 
     let status = Command::new(&rc_exe)
-        .arg("/nologo")
-        .arg("/fo")
-        .arg(&res_file)
-        .arg(&rc_file)
-        .status()
-        .expect("调用 rc.exe 失败");
-    if !status.success() {
-        panic!("rc.exe 编译图标资源失败：{status}");
+        .args(["/nologo", "/fo"])
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status();
+
+    match status {
+        Ok(s) if s.success() && res_path.exists() => {
+            println!("cargo:rustc-link-arg-bin=filebell={}", res_path.display());
+            println!(
+                "cargo:rustc-link-arg-bin=filebell-window={}",
+                res_path.display()
+            );
+        }
+        Ok(s) => {
+            println!("cargo:warning=rc.exe 编译图标资源失败（exit {:?}）", s.code());
+        }
+        Err(e) => {
+            println!("cargo:warning=无法启动 rc.exe：{e}");
+        }
     }
-    println!("cargo:rustc-link-arg={}", res_file.display());
 }
 
-fn find_rc() -> Option<PathBuf> {
-    let kits = std::env::var_os("ProgramFiles(x86)")
-        .map(PathBuf::from)?
-        .join("Windows Kits")
-        .join("10")
-        .join("bin");
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(kits)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path().join("x64").join("rc.exe"))
-        .filter(|path| path.is_file())
+fn find_rc_exe() -> Option<PathBuf> {
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let pf86 =
+        env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+    let kits_bin = Path::new(&pf86).join(r"Windows Kits\10\bin");
+    let entries = fs::read_dir(&kits_bin).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join(r"x64\rc.exe"))
+        .filter(|p| p.is_file())
         .collect();
     candidates.sort();
-    candidates.pop().or_else(|| Some(Path::new("rc.exe").to_path_buf()))
+    candidates.pop()
 }

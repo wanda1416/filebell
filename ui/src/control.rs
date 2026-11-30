@@ -65,6 +65,8 @@ pub struct ProtectedDir {
     pub id: i64,
     pub path: String,
     pub path_lower: String,
+    #[serde(default)]
+    pub file_patterns: String,
     pub mode: String,
     pub enabled: bool,
     pub note: String,
@@ -113,6 +115,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ttl_secs() -> u32 {
+    30
+}
+
+fn default_timeout_ms() -> u32 {
+    35_000
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalSettings {
     pub interpreters: Vec<String>,
@@ -122,11 +132,27 @@ pub struct GlobalSettings {
     pub block_inline_always: bool,
     #[serde(default = "default_true")]
     pub ignore_windows_shell_noise: bool,
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub kernel_intercept_truncate: bool,
+    #[serde(default = "default_true")]
+    pub kernel_enable_fast_cache: bool,
+    #[serde(default = "default_ttl_secs")]
+    pub kernel_fast_cache_ttl_secs: u32,
+    #[serde(default)]
+    pub kernel_fail_open_no_service: bool,
+    #[serde(default = "default_timeout_ms")]
+    pub kernel_request_timeout_ms: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverviewStats {
     pub mode: String,
+    #[serde(default)]
+    pub driver_connected: bool,
+    #[serde(default)]
+    pub fast_cache_hits: u64,
     pub total_dirs: i64,
     pub enabled_dirs: i64,
     pub today_hits: i64,
@@ -223,21 +249,35 @@ pub fn list_dirs() -> Result<Vec<ProtectedDir>, String> {
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
-pub fn add_dir(path: &str, mode: &str, note: &str) -> Result<ProtectedDir, String> {
+pub fn add_dir(
+    path: &str,
+    file_patterns: &str,
+    mode: &str,
+    note: &str,
+) -> Result<ProtectedDir, String> {
     let v = call_raw(&serde_json::json!({
         "cmd": "add_dir",
         "path": path,
+        "file_patterns": file_patterns,
         "mode": mode,
         "note": note
     }))?;
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
-pub fn update_dir(id: i64, path: &str, mode: &str, enabled: bool, note: &str) -> Result<(), String> {
+pub fn update_dir(
+    id: i64,
+    path: &str,
+    file_patterns: &str,
+    mode: &str,
+    enabled: bool,
+    note: &str,
+) -> Result<(), String> {
     call_raw(&serde_json::json!({
         "cmd": "update_dir",
         "id": id,
         "path": path,
+        "file_patterns": file_patterns,
         "mode": mode,
         "enabled": enabled,
         "note": note
@@ -339,13 +379,27 @@ pub fn update_settings(settings: &GlobalSettings) -> Result<(), String> {
 
 /// 打开 Windows 原生文件夹选择对话框（IFileOpenDialog + FOS_PICKFOLDERS）。
 pub fn pick_folder() -> Option<String> {
+    pick_path_dialog(true)
+}
+
+/// 打开 Windows 原生文件选择对话框（用于选择可执行程序或脚本）。
+pub fn pick_file() -> Option<String> {
+    pick_path_dialog(false)
+}
+
+fn pick_path_dialog(folders_only: bool) -> Option<String> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let result = (|| -> windows::core::Result<String> {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let opts = dialog.GetOptions()?;
-            dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+            let extra = if folders_only {
+                FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM
+            } else {
+                FOS_FORCEFILESYSTEM
+            };
+            dialog.SetOptions(opts | extra)?;
             dialog.Show(None)?;
             let item = dialog.GetResult()?;
             let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH)?;

@@ -75,6 +75,7 @@ struct AppState {
     editing_dir_id: Option<i64>,
     editing_rule_id: Option<i64>,
     editing_rule_chain: String,
+    driver_connected: bool,
     settings: Option<GlobalSettings>,
 }
 
@@ -156,7 +157,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 .find(|d| d.id == dir_id as i64)
                 .cloned();
             if let Some(dir) = target {
-                match control::update_dir(dir.id, &dir.path, &dir.mode, enabled, &dir.note) {
+                match control::update_dir(
+                    dir.id,
+                    &dir.path,
+                    &dir.file_patterns,
+                    &dir.mode,
+                    enabled,
+                    &dir.note,
+                ) {
                     Ok(()) => {
                         set_toast(
                             &ui,
@@ -169,7 +177,10 @@ fn main() -> Result<(), slint::PlatformError> {
                         );
                         reload_all(&ui, &st);
                     }
-                    Err(e) => set_toast(&ui, &e, true),
+                    Err(e) => {
+                        set_toast(&ui, &e, true);
+                        render_dir_list(&ui, &st);
+                    }
                 }
             }
         });
@@ -184,6 +195,7 @@ fn main() -> Result<(), slint::PlatformError> {
             st.borrow_mut().editing_dir_id = None;
             ui.set_dir_modal_title("添加受保护文件夹".into());
             ui.set_dir_modal_path("".into());
+            ui.set_dir_modal_patterns("".into());
             ui.set_dir_modal_note("".into());
             ui.set_dir_modal_mode_index(0);
             ui.set_dir_modal_open(true);
@@ -206,6 +218,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.borrow_mut().editing_dir_id = Some(dir.id);
                 ui.set_dir_modal_title("编辑受保护目录".into());
                 ui.set_dir_modal_path(dir.path.into());
+                ui.set_dir_modal_patterns(dir.file_patterns.into());
                 ui.set_dir_modal_note(dir.note.into());
                 ui.set_dir_modal_mode_index(if dir.mode == "protect" { 1 } else { 0 });
                 ui.set_dir_modal_open(true);
@@ -231,6 +244,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_submit_dir_modal(move || {
             let Some(ui) = weak.upgrade() else { return };
             let path = ui.get_dir_modal_path().to_string();
+            let patterns = ui.get_dir_modal_patterns().to_string();
             let note = ui.get_dir_modal_note().to_string();
             let mode = if ui.get_dir_modal_mode_index() == 1 {
                 "protect"
@@ -247,9 +261,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     .find(|d| d.id == id)
                     .map(|d| d.enabled)
                     .unwrap_or(true);
-                control::update_dir(id, &path, mode, enabled, &note)
+                control::update_dir(id, &path, &patterns, mode, enabled, &note)
             } else {
-                control::add_dir(&path, mode, &note).map(|created| {
+                control::add_dir(&path, &patterns, mode, &note).map(|created| {
                     st.borrow_mut().selected_dir_id = Some(created.id);
                 })
             };
@@ -297,7 +311,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             ui.set_rule_modal_title("添加应用 / 脚本权限规则".into());
             ui.set_rule_modal_type_index(0);
-            ui.set_rule_modal_exe("C:\\Python312\\python.exe".into());
+            ui.set_rule_modal_exe("".into());
             ui.set_rule_modal_script("".into());
             ui.set_rule_modal_read_index(0);
             ui.set_rule_modal_write_index(2);
@@ -362,6 +376,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_rule_modal_write_index(2);
                 ui.set_rule_modal_note("".into());
                 ui.set_rule_modal_open(true);
+            }
+        });
+    }
+
+    // 原生文件选择对话框（规则主程序）
+    {
+        let weak = ui.as_weak();
+        ui.on_pick_exe_for_rule_modal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(file) = control::pick_file() {
+                ui.set_rule_modal_exe(file.into());
             }
         });
     }
@@ -502,6 +527,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| !s.is_empty())
                 .collect();
+            let exclude_dirs: Vec<String> = ui
+                .get_set_exclude_dirs()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
             let retention_days = ui
                 .get_set_retention_days()
                 .trim()
@@ -510,8 +541,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let max_db_mb = ui.get_set_max_db_mb().trim().parse::<i64>().unwrap_or(100);
             let block_inline_always = ui.get_set_block_inline_always();
             let ignore_windows_shell_noise = ui.get_set_ignore_win_shell_noise();
+            let kernel_enable_fast_cache = ui.get_set_kernel_fast_cache();
             let autostart_minimized = ui.get_set_autostart_minimized();
 
+            let prev = st.borrow().settings.clone();
             let settings = GlobalSettings {
                 interpreters,
                 ignore_processes,
@@ -519,13 +552,34 @@ fn main() -> Result<(), slint::PlatformError> {
                 max_db_mb,
                 block_inline_always,
                 ignore_windows_shell_noise,
+                exclude_dirs,
+                kernel_intercept_truncate: prev
+                    .as_ref()
+                    .map(|s| s.kernel_intercept_truncate)
+                    .unwrap_or(true),
+                kernel_enable_fast_cache,
+                kernel_fast_cache_ttl_secs: prev
+                    .as_ref()
+                    .map(|s| s.kernel_fast_cache_ttl_secs)
+                    .unwrap_or(30),
+                kernel_fail_open_no_service: prev
+                    .as_ref()
+                    .map(|s| s.kernel_fail_open_no_service)
+                    .unwrap_or(false),
+                kernel_request_timeout_ms: prev
+                    .as_ref()
+                    .map(|s| s.kernel_request_timeout_ms)
+                    .unwrap_or(35_000),
             };
             match control::update_settings(&settings) {
                 Ok(()) => {
                     st.borrow_mut().settings = Some(settings);
                     match set_autostart_task(autostart_minimized) {
                         Ok(()) => set_toast(&ui, "全局设置已保存并热生效", false),
-                        Err(e) => set_toast(&ui, &format!("服务设置已生效，但开机自启更新失败：{e}"), true),
+                        Err(e) => {
+                            ui.set_set_autostart_minimized(!autostart_minimized);
+                            set_toast(&ui, &format!("服务设置已生效，但开机自启更新失败：{e}"), true);
+                        }
                     }
                 }
                 Err(e) => set_toast(&ui, &e, true),
@@ -557,10 +611,10 @@ fn reload_all(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
             }
             ui.set_filter_dir_options(ModelRc::new(VecModel::from(opts)));
 
+            refresh_overview(ui, state);
             render_dir_list(ui, state);
             refresh_selected_dir(ui, state);
             refresh_audits(ui, state);
-            refresh_overview(ui);
             refresh_settings(ui, state);
         }
         Err(err) => {
@@ -573,39 +627,59 @@ fn reload_all(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
 fn render_dir_list(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     let g = state.borrow();
     ui.set_dir_count_badge(g.dirs.len().to_string().into());
+    let drv_on = g.driver_connected;
     let items: Vec<DirItem> = g
         .dirs
         .iter()
-        .map(|d| DirItem {
-            id: d.id as i32,
-            name: shared::basename(&d.path).to_string().into(),
-            path: d.path.clone().into(),
-            mode_label: if d.mode == "protect" {
-                "审批拦截".into()
+        .map(|d| {
+            let is_protect = d.mode == "protect";
+            let (mode_label, mode_tone) = if is_protect {
+                if drv_on {
+                    ("审批拦截", 0)
+                } else {
+                    ("拦截(未激活)", 1)
+                }
             } else {
-                "仅观察".into()
-            },
-            is_protect: d.mode == "protect",
-            enabled: d.enabled,
-            note: d.note.clone().into(),
-            stats: format!("{} 条规则 · 今日 {} 次命中", d.rule_count, d.today_hits).into(),
-            selected: Some(d.id) == g.selected_dir_id,
+                ("仅观察", 3)
+            };
+            let pat_hint = if d.file_patterns.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", d.file_patterns)
+            };
+            DirItem {
+                id: d.id as i32,
+                name: shared::basename(&d.path).to_string().into(),
+                path: d.path.clone().into(),
+                file_patterns: d.file_patterns.clone().into(),
+                mode_label: mode_label.into(),
+                mode_tone,
+                is_protect,
+                enabled: d.enabled,
+                note: d.note.clone().into(),
+                stats: format!("{} 条规则 · 今日 {} 次命中{}", d.rule_count, d.today_hits, pat_hint).into(),
+                selected: Some(d.id) == g.selected_dir_id,
+            }
         })
         .collect();
     ui.set_dirs(ModelRc::new(VecModel::from(items)));
 }
 
 fn refresh_selected_dir(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
-    let selected = {
+    let (selected, drv_on) = {
         let g = state.borrow();
-        g.selected_dir_id
-            .and_then(|id| g.dirs.iter().find(|d| d.id == id).cloned())
+        (
+            g.selected_dir_id
+                .and_then(|id| g.dirs.iter().find(|d| d.id == id).cloned()),
+            g.driver_connected,
+        )
     };
 
     let Some(dir) = selected else {
         ui.set_selected_dir_id(-1);
         ui.set_selected_dir_path("尚未选择受保护目录".into());
         ui.set_selected_dir_note("".into());
+        ui.set_selected_dir_patterns("全部文件".into());
         ui.set_dir_rules(ModelRc::new(VecModel::from(Vec::<RuleItem>::new())));
         ui.set_dir_audits(ModelRc::new(VecModel::from(Vec::<AuditItem>::new())));
         return;
@@ -614,10 +688,22 @@ fn refresh_selected_dir(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     ui.set_selected_dir_id(dir.id as i32);
     ui.set_selected_dir_path(dir.path.clone().into());
     ui.set_selected_dir_note(dir.note.clone().into());
+    ui.set_selected_dir_patterns(
+        if dir.file_patterns.trim().is_empty() {
+            "全部文件".to_string()
+        } else {
+            dir.file_patterns.clone()
+        }
+        .into(),
+    );
     ui.set_selected_dir_is_protect(dir.mode == "protect");
     ui.set_selected_dir_mode_label(
         if dir.mode == "protect" {
-            "目录策略：审批拦截（内核）"
+            if drv_on {
+                "目录策略：审批拦截（内核已激活）"
+            } else {
+                "目录策略：审批拦截（未加载驱动，当前仅观察）"
+            }
         } else {
             "目录策略：仅观察提示"
         }
@@ -667,9 +753,12 @@ fn read_audit_filters(
         None
     };
     let action = match ui.get_filter_action_index() {
-        1 => "read",
-        2 => "write",
-        3 => "delete",
+        1 => "open",
+        2 => "read",
+        3 => "write",
+        4 => "delete",
+        5 => "rename",
+        6 => "truncate",
         _ => "all",
     };
     let decision = match ui.get_filter_decision_index() {
@@ -746,15 +835,23 @@ fn render_audit_rows(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
             }
             .into(),
         );
-        ui.set_detail_access(format!("CreateOptions=0x{:X}", ev.create_options).into());
+        ui.set_detail_access(
+            format!(
+                "DesiredAccess=0x{:X} · CreateOptions=0x{:X}",
+                ev.desired_access, ev.create_options
+            )
+            .into(),
+        );
     } else {
         ui.set_has_audit_detail(false);
     }
 }
 
-fn refresh_overview(ui: &AppWindow) {
+fn refresh_overview(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     if let Ok(ov) = control::get_overview() {
-        let is_protect = ov.mode == "protect";
+        let is_protect = ov.mode == "protect" || ov.driver_connected;
+        state.borrow_mut().driver_connected = is_protect;
+        ui.set_driver_connected(is_protect);
         ui.set_status_banner(
             if is_protect {
                 "内核保护模式已激活（\\FileBellPort 已连接）· 设为「审批拦截」的目录将实时拦截未授权读写删"
@@ -765,9 +862,13 @@ fn refresh_overview(ui: &AppWindow) {
         );
         ui.set_ov_mode(
             if is_protect {
-                "PROTECT 内核拦截已激活"
+                if ov.fast_cache_hits > 0 {
+                    format!("PROTECT 内核拦截（缓存命中 {}）", ov.fast_cache_hits)
+                } else {
+                    "PROTECT 内核拦截已激活".to_string()
+                }
             } else {
-                "OBSERVE 观察提示"
+                "OBSERVE 观察提示".to_string()
             }
             .into(),
         );
@@ -784,10 +885,12 @@ fn refresh_settings(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     if let Ok(settings) = control::get_settings() {
         ui.set_set_interpreters(settings.interpreters.join(", ").into());
         ui.set_set_ignore_processes(settings.ignore_processes.join(", ").into());
+        ui.set_set_exclude_dirs(settings.exclude_dirs.join(", ").into());
         ui.set_set_retention_days(settings.retention_days.to_string().into());
         ui.set_set_max_db_mb(settings.max_db_mb.to_string().into());
         ui.set_set_block_inline_always(settings.block_inline_always);
         ui.set_set_ignore_win_shell_noise(settings.ignore_windows_shell_noise);
+        ui.set_set_kernel_fast_cache(settings.kernel_enable_fast_cache);
         state.borrow_mut().settings = Some(settings);
     }
     ui.set_set_autostart_minimized(query_autostart_task());
@@ -805,8 +908,11 @@ fn to_audit_item(e: &AuditEvent, selected: bool) -> AuditItem {
         _ => "仅提示",
     };
     let action_label = match e.action.as_str() {
+        "open" => "打开",
         "write" => "写入",
         "delete" => "删除",
+        "rename" => "重命名",
+        "truncate" => "截断",
         _ => "读取",
     };
     AuditItem {

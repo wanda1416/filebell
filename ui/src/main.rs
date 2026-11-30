@@ -14,7 +14,7 @@ mod shared;
 
 use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
@@ -107,6 +107,7 @@ const IDM_START_SERVICE: usize = 1004;
 
 /// 资源管理器重启后系统广播的消息，收到后要重新加托盘图标。
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 
 fn wide(value: &str) -> Vec<u16> {
     std::ffi::OsStr::new(value).encode_wide().chain(once(0)).collect()
@@ -154,13 +155,8 @@ fn show_balloon(hwnd: HWND, title: &str, text: &str) {
 static LAST_BALLOON_MS: AtomicU64 = AtomicU64::new(0);
 
 fn show_pending_alerts(hwnd: HWND) {
-    let alerts = pipe::take_alerts();
-    let Some(alert) = alerts.last() else {
-        return;
-    };
-
-    // 全局气泡节流（10 秒内最多弹 1 条），避免 Windows 通知中心排队连弹半小时；
-    // 完整明细全部保留在主窗口「行为审计」与日志中。
+    // 全局气泡节流（10 秒内最多弹 1 条），避免 Windows 通知中心排队连弹；
+    // 冷却期内暂不取走队列，冷却结束后一次性汇总提示。
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -169,6 +165,11 @@ fn show_pending_alerts(hwnd: HWND) {
     if now_ms.saturating_sub(prev) < 10_000 {
         return;
     }
+
+    let alerts = pipe::take_alerts();
+    let Some(alert) = alerts.last() else {
+        return;
+    };
     LAST_BALLOON_MS.store(now_ms, Ordering::Relaxed);
 
     let is_blocked = alert.process.starts_with("[已拦截:");
@@ -234,17 +235,17 @@ fn show_about(hwnd: HWND) {
 }
 
 fn show_tips(hwnd: HWND) {
-    let config = shared::config_path();
+    let data = shared::data_dir();
     let logs = shared::logs_dir();
     let text = wide(&format!(
-        "Filebell 常驻在托盘，只提示，不阻止任何访问。\r\n\r\n\
-         · 服务运行且文件命中保护目录时，这里会弹气泡\r\n\
-         · 每条提示同时写入日志\r\n\
-         · 右键图标：打开主窗口 / 使用提示 / 打开日志目录 / 退出\r\n\r\n\
-         主窗口关闭后托盘继续运行，不占用 UI 框架的内存。\r\n\r\n\
-         配置：{}\r\n\
-         日志：{}",
-        config.display(),
+        "Filebell 常驻在托盘，默认处于观察模式（仅提示，不阻止访问）。\r\n\r\n\
+         · 文件命中受保护目录时，托盘会弹气泡并记录行为审计\r\n\
+         · 右键图标：打开主窗口 / 使用提示 / 打开日志目录 / 关于 / 退出\r\n\
+         · 主窗口关闭后托盘继续常驻，不占用 UI 框架内存\r\n\
+         · 若需真正拦截未授权读写删，可部署可选内核驱动进入 PROTECT 模式\r\n\r\n\
+         数据目录：{}\r\n\
+         日志目录：{}",
+        data.display(),
         logs.display()
     ));
     let caption = wide("Filebell 使用提示");
@@ -410,8 +411,13 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
     if taskbar_created != 0 && message == taskbar_created {
-        // 资源管理器重启会清空托盘区，这里重新加图标保持常驻。
-        let icon = app_icon().or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() });
+        // 资源管理器重启会清空托盘区，这里重新加图标保持常驻（复用已加载的 HICON 避免泄漏）。
+        let cached = TRAY_ICON.load(Ordering::Relaxed);
+        let icon = if cached != 0 {
+            Some(HICON(cached as *mut std::ffi::c_void))
+        } else {
+            app_icon().or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() })
+        };
         if let Some(icon) = icon {
             add_tray_icon(hwnd, icon);
         }
@@ -486,8 +492,14 @@ fn run() -> windows::core::Result<()> {
     add_tray_icon(hwnd, icon);
     pipe::spawn(hwnd.0 as isize);
     approval::spawn();
-    // 一步启动：若后台服务未运行，自动触发一次 UAC 无黑框拉起。
-    let _ = shared::ensure_service_running();
+    // 异步拉起后台服务（避免同步 UAC 阻塞托盘消息循环与主窗口启动）。
+    std::thread::Builder::new()
+        .name("filebell-ensure-svc".to_string())
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let _ = shared::ensure_service_running();
+        })
+        .ok();
     // 除非显式传入 --minimized（供开机自启最小化到托盘使用），默认打开主窗口。
     let start_minimized = std::env::args().any(|a| a.eq_ignore_ascii_case("--minimized"));
     if !start_minimized {

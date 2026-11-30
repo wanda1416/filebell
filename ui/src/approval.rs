@@ -1,7 +1,7 @@
 //! 实时审批弹窗客户端（纯原生 Win32，0 额外 UI 框架内存）。
 //!
 //! 后台线程常连 `\\.\pipe\filebell-approval`，收到内核拦截询问后立即弹出置顶原生窗口，
-//! 支持倒计时自动拒绝、本次允许（15s 缓存）、永久允许（内联脚本自动禁用）、本次拒绝与永久禁止。
+//! 支持倒计时自动拒绝、临时允许（5 分钟会话缓存）、永久允许（内联脚本自动禁用）、本次拒绝与永久禁止。
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -122,6 +122,8 @@ extern "system" {
 
 #[link(name = "user32")]
 extern "system" {
+    fn GetDC(hwnd: isize) -> isize;
+    fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
     fn RegisterClassW(wc: *const WndClassW) -> u16;
     fn CreateWindowExW(
         ex_style: u32,
@@ -172,6 +174,13 @@ extern "system" {
         face_name: *const u16,
     ) -> isize;
     fn DeleteObject(obj: isize) -> i32;
+    fn GetDeviceCaps(hdc: isize, index: i32) -> i32;
+}
+
+const LOGPIXELSX: i32 = 88;
+
+fn dpi_scale(val: i32, dpi: i32) -> i32 {
+    (val * dpi + 48) / 96
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,8 +322,21 @@ fn show_approval_dialog(prompt: &ApprovalPrompt) -> &'static str {
         unsafe { RegisterClassW(&wc) };
     });
 
-    let width = 540;
-    let height = 315;
+    let dpi = unsafe {
+        let hdc = GetDC(0);
+        let d = if hdc != 0 {
+            let v = GetDeviceCaps(hdc, LOGPIXELSX);
+            ReleaseDC(0, hdc);
+            v
+        } else {
+            96
+        };
+        if d >= 96 { d } else { 96 }
+    };
+    let s = |v: i32| dpi_scale(v, dpi);
+
+    let width = s(540);
+    let height = s(315);
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let x = ((screen_w - width) / 2).max(40);
@@ -344,7 +366,7 @@ fn show_approval_dialog(prompt: &ApprovalPrompt) -> &'static str {
     let font_face = wide("Microsoft YaHei UI");
     let font = unsafe {
         CreateFontW(
-            -14,
+            s(-14),
             0,
             0,
             0,
@@ -362,7 +384,7 @@ fn show_approval_dialog(prompt: &ApprovalPrompt) -> &'static str {
     };
     let bold_font = unsafe {
         CreateFontW(
-            -16,
+            s(-16),
             0,
             0,
             0,
@@ -381,7 +403,9 @@ fn show_approval_dialog(prompt: &ApprovalPrompt) -> &'static str {
 
     let action_cn = match prompt.action.as_str() {
         "write" => "写入 / 修改文件",
+        "truncate" => "截断 / 修改文件",
         "delete" => "删除文件",
+        "rename" => "重命名 / 移动文件",
         _ => "读取文件",
     };
 
@@ -390,10 +414,10 @@ fn show_approval_dialog(prompt: &ApprovalPrompt) -> &'static str {
         "STATIC",
         &header_text,
         WS_CHILD | WS_VISIBLE,
-        18,
-        14,
-        300,
-        24,
+        s(18),
+        s(14),
+        s(300),
+        s(24),
         hwnd,
         0,
         instance,
@@ -407,10 +431,10 @@ fn show_approval_dialog(prompt: &ApprovalPrompt) -> &'static str {
         "STATIC",
         &countdown_text,
         WS_CHILD | WS_VISIBLE,
-        328,
-        16,
-        190,
-        22,
+        s(328),
+        s(16),
+        s(190),
+        s(22),
         hwnd,
         0,
         instance,
@@ -438,10 +462,10 @@ fn show_approval_dialog(prompt: &ApprovalPrompt) -> &'static str {
         "EDIT",
         &details,
         WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-        18,
-        46,
-        488,
-        162,
+        s(18),
+        s(46),
+        s(488),
+        s(162),
         hwnd,
         0,
         instance,
@@ -452,10 +476,10 @@ fn show_approval_dialog(prompt: &ApprovalPrompt) -> &'static str {
         "BUTTON",
         "临时允许 (5分钟)",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-        18,
-        224,
-        130,
-        34,
+        s(18),
+        s(224),
+        s(130),
+        s(34),
         hwnd,
         ID_ALLOW_ONCE,
         instance,
@@ -465,10 +489,10 @@ fn show_approval_dialog(prompt: &ApprovalPrompt) -> &'static str {
         "BUTTON",
         "永久允许",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        156,
-        224,
-        104,
-        34,
+        s(156),
+        s(224),
+        s(104),
+        s(34),
         hwnd,
         ID_ALLOW_ALWAYS,
         instance,
@@ -481,10 +505,10 @@ fn show_approval_dialog(prompt: &ApprovalPrompt) -> &'static str {
         "BUTTON",
         "本次拒绝",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        286,
-        224,
-        106,
-        34,
+        s(286),
+        s(224),
+        s(106),
+        s(34),
         hwnd,
         ID_DENY_ONCE,
         instance,
@@ -494,10 +518,10 @@ fn show_approval_dialog(prompt: &ApprovalPrompt) -> &'static str {
         "BUTTON",
         "永久禁止",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        400,
-        224,
-        106,
-        34,
+        s(400),
+        s(224),
+        s(106),
+        s(34),
         hwnd,
         ID_DENY_ALWAYS,
         instance,
