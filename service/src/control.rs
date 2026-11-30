@@ -20,16 +20,19 @@ pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\filebell-control";
 
 const INVALID_HANDLE_VALUE: isize = -1;
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
 const PIPE_TYPE_MESSAGE: u32 = 0x0000_0004;
 const PIPE_READMODE_MESSAGE: u32 = 0x0000_0002;
 const PIPE_WAIT: u32 = 0x0000_0000;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 
-/// 观察模式下允许本机已登录用户读写配置；进入 PROTECT 拦截模式时可收紧为管理员组。
-const CONTROL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)";
+/// 观察模式允许本机已登录用户读写配置；PROTECT 内核拦截模式收紧为仅 SYSTEM + Administrators。
+const CONTROL_SDDL_OBSERVE: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)";
+const CONTROL_SDDL_PROTECT: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
 
 #[repr(C)]
+#[allow(dead_code)]
 struct SecurityAttributes {
     length: u32,
     descriptor: *mut c_void,
@@ -46,7 +49,7 @@ extern "system" {
         out_buffer_size: u32,
         in_buffer_size: u32,
         default_timeout: u32,
-        security_attributes: *mut SecurityAttributes,
+        security_attributes: *mut c_void,
     ) -> isize;
     fn ConnectNamedPipe(pipe: isize, overlapped: *mut c_void) -> i32;
     fn ReadFile(
@@ -211,7 +214,7 @@ fn serve(
             return;
         }
 
-        let pipe = create_control_pipe();
+        let pipe = create_control_pipe(driver.is_some());
         if pipe == INVALID_HANDLE_VALUE || pipe == 0 {
             std::thread::sleep(Duration::from_secs(3));
             continue;
@@ -270,159 +273,169 @@ fn handle_request(
     };
 
     let today = format_local_date();
-    let db = db_lock.lock().unwrap_or_else(|p| p.into_inner());
-    let mut dirty = false;
     let active_mode = if driver.is_some() { "protect" } else { "observe" };
-    let response = match req {
-        ControlRequest::Ping => ControlResponse::ok(serde_json::json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "mode": active_mode,
-            "driver_connected": driver.is_some()
-        })),
-        ControlRequest::Shutdown => {
-            let stopping = crate::request_pipe_shutdown();
-            ControlResponse::ok(serde_json::json!({ "stopping": stopping }))
-        }
-        ControlRequest::GetOverview => match db.get_overview(&today) {
-            Ok(mut v) => {
-                v.mode = active_mode.to_string();
-                ControlResponse::ok(v)
+    let (response, new_snapshot) = {
+        let db = db_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut dirty = false;
+
+        let response = match req {
+            ControlRequest::Ping => ControlResponse::ok(serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "mode": active_mode,
+                "driver_connected": driver.is_some()
+            })),
+            ControlRequest::Shutdown => {
+                let stopping = crate::request_pipe_shutdown();
+                ControlResponse::ok(serde_json::json!({ "stopping": stopping }))
             }
-            Err(e) => ControlResponse::err(e),
-        },
-        ControlRequest::ListDirs => match db.list_dirs(&today) {
-            Ok(v) => ControlResponse::ok(v),
-            Err(e) => ControlResponse::err(e),
-        },
-        ControlRequest::AddDir { path, mode, note } => match db.add_dir(&path, &mode, &note) {
-            Ok(v) => {
-                dirty = true;
-                ControlResponse::ok(v)
-            }
-            Err(e) => ControlResponse::err(e),
-        },
-        ControlRequest::UpdateDir {
-            id,
-            path,
-            mode,
-            enabled,
-            note,
-        } => match db.update_dir(id, &path, &mode, enabled, &note) {
-            Ok(()) => {
-                dirty = true;
-                ControlResponse::ok(serde_json::json!({ "id": id }))
-            }
-            Err(e) => ControlResponse::err(e),
-        },
-        ControlRequest::DeleteDir { id } => match db.delete_dir(id) {
-            Ok(()) => {
-                dirty = true;
-                ControlResponse::ok(serde_json::json!({ "id": id }))
-            }
-            Err(e) => ControlResponse::err(e),
-        },
-        ControlRequest::ListRules { dir_id } => match db.list_rules(dir_id) {
-            Ok(v) => ControlResponse::ok(v),
-            Err(e) => ControlResponse::err(e),
-        },
-        ControlRequest::UpsertRule {
-            id,
-            dir_id,
-            actor_type,
-            exe_path,
-            script_path,
-            chain_hint,
-            read_policy,
-            write_policy,
-            note,
-        } => match db.upsert_rule(
-            id,
-            dir_id,
-            &actor_type,
-            &exe_path,
-            &script_path,
-            &chain_hint,
-            &read_policy,
-            &write_policy,
-            &note,
-        ) {
-            Ok(rule_id) => {
-                dirty = true;
-                ControlResponse::ok(serde_json::json!({ "id": rule_id }))
-            }
-            Err(e) => ControlResponse::err(e),
-        },
-        ControlRequest::DeleteRule { id } => match db.delete_rule(id) {
-            Ok(()) => {
-                dirty = true;
-                ControlResponse::ok(serde_json::json!({ "id": id }))
-            }
-            Err(e) => ControlResponse::err(e),
-        },
-        ControlRequest::QueryAudits {
-            dir_id,
-            action,
-            decision,
-            query,
-            limit,
-        } => match db.query_audits(&AuditFilter {
-            dir_id,
-            action,
-            decision,
-            query,
-            limit,
-        }) {
-            Ok(v) => ControlResponse::ok(v),
-            Err(e) => ControlResponse::err(e),
-        },
-        ControlRequest::ExportAuditsCsv {
-            dir_id,
-            action,
-            decision,
-            query,
-        } => match db.export_audits_csv(&AuditFilter {
-            dir_id,
-            action,
-            decision,
-            query,
-            limit: Some(1000),
-        }) {
-            Ok(csv) => ControlResponse::ok(serde_json::json!({ "csv": csv })),
-            Err(e) => ControlResponse::err(e),
-        },
-        ControlRequest::GetSettings => match db.get_settings() {
-            Ok(v) => ControlResponse::ok(v),
-            Err(e) => ControlResponse::err(e),
-        },
-        ControlRequest::UpdateSettings { settings } => match db.update_settings(&settings) {
-            Ok(()) => {
-                dirty = true;
-                ControlResponse::ok(serde_json::json!({ "updated": true }))
-            }
-            Err(e) => ControlResponse::err(e),
-        },
+            ControlRequest::GetOverview => match db.get_overview(&today) {
+                Ok(mut v) => {
+                    v.mode = active_mode.to_string();
+                    ControlResponse::ok(v)
+                }
+                Err(e) => ControlResponse::err(e),
+            },
+            ControlRequest::ListDirs => match db.list_dirs(&today) {
+                Ok(v) => ControlResponse::ok(v),
+                Err(e) => ControlResponse::err(e),
+            },
+            ControlRequest::AddDir { path, mode, note } => match db.add_dir(&path, &mode, &note) {
+                Ok(v) => {
+                    dirty = true;
+                    ControlResponse::ok(v)
+                }
+                Err(e) => ControlResponse::err(e),
+            },
+            ControlRequest::UpdateDir {
+                id,
+                path,
+                mode,
+                enabled,
+                note,
+            } => match db.update_dir(id, &path, &mode, enabled, &note) {
+                Ok(()) => {
+                    dirty = true;
+                    ControlResponse::ok(serde_json::json!({ "id": id }))
+                }
+                Err(e) => ControlResponse::err(e),
+            },
+            ControlRequest::DeleteDir { id } => match db.delete_dir(id) {
+                Ok(()) => {
+                    dirty = true;
+                    ControlResponse::ok(serde_json::json!({ "id": id }))
+                }
+                Err(e) => ControlResponse::err(e),
+            },
+            ControlRequest::ListRules { dir_id } => match db.list_rules(dir_id) {
+                Ok(v) => ControlResponse::ok(v),
+                Err(e) => ControlResponse::err(e),
+            },
+            ControlRequest::UpsertRule {
+                id,
+                dir_id,
+                actor_type,
+                exe_path,
+                script_path,
+                chain_hint,
+                read_policy,
+                write_policy,
+                note,
+            } => match db.upsert_rule(
+                id,
+                dir_id,
+                &actor_type,
+                &exe_path,
+                &script_path,
+                &chain_hint,
+                &read_policy,
+                &write_policy,
+                &note,
+            ) {
+                Ok(rule_id) => {
+                    dirty = true;
+                    ControlResponse::ok(serde_json::json!({ "id": rule_id }))
+                }
+                Err(e) => ControlResponse::err(e),
+            },
+            ControlRequest::DeleteRule { id } => match db.delete_rule(id) {
+                Ok(()) => {
+                    dirty = true;
+                    ControlResponse::ok(serde_json::json!({ "id": id }))
+                }
+                Err(e) => ControlResponse::err(e),
+            },
+            ControlRequest::QueryAudits {
+                dir_id,
+                action,
+                decision,
+                query,
+                limit,
+            } => match db.query_audits(&AuditFilter {
+                dir_id,
+                action,
+                decision,
+                query,
+                limit,
+            }) {
+                Ok(v) => ControlResponse::ok(v),
+                Err(e) => ControlResponse::err(e),
+            },
+            ControlRequest::ExportAuditsCsv {
+                dir_id,
+                action,
+                decision,
+                query,
+            } => match db.export_audits_csv(&AuditFilter {
+                dir_id,
+                action,
+                decision,
+                query,
+                limit: Some(1000),
+            }) {
+                Ok(csv) => ControlResponse::ok(serde_json::json!({ "csv": csv })),
+                Err(e) => ControlResponse::err(e),
+            },
+            ControlRequest::GetSettings => match db.get_settings() {
+                Ok(v) => ControlResponse::ok(v),
+                Err(e) => ControlResponse::err(e),
+            },
+            ControlRequest::UpdateSettings { settings } => match db.update_settings(&settings) {
+                Ok(()) => {
+                    dirty = true;
+                    ControlResponse::ok(serde_json::json!({ "updated": true }))
+                }
+                Err(e) => ControlResponse::err(e),
+            },
+        };
+
+        let snap = if dirty { db.snapshot(&today).ok() } else { None };
+        (response, snap)
     };
 
-    if dirty {
-        if let Ok(new_snap) = db.snapshot(&today) {
-            if let Some(ref bridge) = driver {
-                let _ = bridge.sync_dirs(&new_snap);
-            }
-            if let Ok(mut guard) = snapshot_lock.write() {
-                *guard = new_snap;
-            }
+    // 释放 db 锁后再执行内核端口 IPC 与刷新快照，消除持锁 IPC 阻塞风险。
+    if let Some(new_snap) = new_snapshot {
+        if let Some(ref bridge) = driver {
+            let _ = bridge.sync_dirs(&new_snap);
+        }
+        if let Ok(mut guard) = snapshot_lock.write() {
+            *guard = new_snap;
         }
     }
 
     response
 }
 
-fn create_control_pipe() -> isize {
+fn create_control_pipe(protect_active: bool) -> isize {
     let name: Vec<u16> = std::ffi::OsStr::new(CONTROL_PIPE_NAME)
         .encode_wide()
         .chain(once(0))
         .collect();
-    let sddl: Vec<u16> = std::ffi::OsStr::new(CONTROL_SDDL)
+    let sddl_str = if protect_active {
+        CONTROL_SDDL_PROTECT
+    } else {
+        CONTROL_SDDL_OBSERVE
+    };
+    let sddl: Vec<u16> = std::ffi::OsStr::new(sddl_str)
         .encode_wide()
         .chain(once(0))
         .collect();
@@ -449,13 +462,17 @@ fn create_control_pipe() -> isize {
     let pipe = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
-            PIPE_ACCESS_DUPLEX,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-            4,
+            1,
             MAX_PAYLOAD_BYTES as u32,
             MAX_PAYLOAD_BYTES as u32,
             0,
-            if converted { &mut attributes } else { null_mut() },
+            if converted {
+                (&mut attributes as *mut SecurityAttributes).cast::<c_void>()
+            } else {
+                null_mut()
+            },
         )
     };
 

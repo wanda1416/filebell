@@ -3,8 +3,12 @@
 //! 位置：`%ProgramData%\Filebell\filebell.db`（WAL + 低内存页缓存 2MB）。
 //! 首次启动自动迁移旧 `config.ini` 中的受保护目录与忽略进程。
 
+use std::ffi::c_void;
 use std::fs;
+use std::iter::once;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::ptr::null_mut;
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -265,6 +269,7 @@ impl Database {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("无法创建数据目录 {}：{e}", parent.display()))?;
+            harden_data_dir(parent)?;
         }
 
         let conn = Connection::open(db_path)
@@ -920,11 +925,104 @@ fn normalize_display_and_lower(raw: &str) -> Result<(String, String), String> {
     if !is_absolute {
         return Err("受保护目录必须是绝对路径，例如 C:\\FileBellTest".to_string());
     }
+    if path.split('\\').any(|seg| seg == "..") {
+        return Err("受保护目录路径不能包含相对跳转段 \"..\"".to_string());
+    }
     while path.len() > 3 && path.ends_with('\\') {
         path.pop();
     }
     let lower = path.to_lowercase();
     Ok((path, lower))
+}
+
+const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const SE_FILE_OBJECT: u32 = 1;
+const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+/// 数据目录安全加固：拒绝重解析点（符号链接/联接点），并将目录写权限收敛为 SYSTEM + Administrators。
+const DATA_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;AU)";
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileAttributesW(file_name: *const u16) -> u32;
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_sddl: *const u16,
+        revision: u32,
+        descriptor: *mut *mut c_void,
+        descriptor_size: *mut u32,
+    ) -> i32;
+    fn GetSecurityDescriptorDacl(
+        sd: *mut c_void,
+        dacl_present: *mut i32,
+        dacl: *mut *mut c_void,
+        dacl_defaulted: *mut i32,
+    ) -> i32;
+    fn SetNamedSecurityInfoW(
+        object_name: *mut u16,
+        object_type: u32,
+        security_info: u32,
+        owner: *mut c_void,
+        group: *mut c_void,
+        dacl: *mut c_void,
+        sacl: *mut c_void,
+    ) -> u32;
+}
+
+fn harden_data_dir(dir: &Path) -> Result<(), String> {
+    let mut wide_path: Vec<u16> = dir.as_os_str().encode_wide().chain(once(0)).collect();
+    let attrs = unsafe { GetFileAttributesW(wide_path.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return Err(format!("无法校验数据目录属性：{}", dir.display()));
+    }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(format!(
+            "安全拒绝：数据目录 {} 是符号链接或重解析点，拒绝加载数据库",
+            dir.display()
+        ));
+    }
+
+    let sddl: Vec<u16> = std::ffi::OsStr::new(DATA_DIR_SDDL)
+        .encode_wide()
+        .chain(once(0))
+        .collect();
+    let mut sd: *mut c_void = null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok != 0 && !sd.is_null() {
+        let mut present = 0i32;
+        let mut defaulted = 0i32;
+        let mut dacl: *mut c_void = null_mut();
+        if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) } != 0
+            && present != 0
+        {
+            let _ = unsafe {
+                SetNamedSecurityInfoW(
+                    wide_path.as_mut_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    dacl,
+                    null_mut(),
+                )
+            };
+        }
+        unsafe { LocalFree(sd) };
+    }
+    Ok(())
 }
 
 fn normalize_mode(mode: &str) -> &'static str {

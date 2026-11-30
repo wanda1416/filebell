@@ -13,19 +13,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\filebell-alerts";
-
 const INVALID_HANDLE_VALUE: isize = -1;
-const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+const PIPE_ACCESS_OUTBOUND: u32 = 0x0000_0002;
+const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
 const PIPE_TYPE_MESSAGE: u32 = 0x0000_0004;
 const PIPE_READMODE_MESSAGE: u32 = 0x0000_0002;
 const PIPE_WAIT: u32 = 0x0000_0000;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const QUEUE_CAPACITY: usize = 256;
 
-/// 允许本机已登录用户连接；观察模式不涉及决策，权限只影响提示可见性。
-const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)";
-
+/// SYSTEM/管理员全权，已登录用户仅授予只读（GR），且启用首实例标志防管道抢占。
+const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)";
 #[repr(C)]
+#[allow(dead_code)]
 struct SecurityAttributes {
     length: u32,
     descriptor: *mut c_void,
@@ -42,7 +42,7 @@ extern "system" {
         out_buffer_size: u32,
         in_buffer_size: u32,
         default_timeout: u32,
-        security_attributes: *mut SecurityAttributes,
+        security_attributes: *mut c_void,
     ) -> isize;
     fn ConnectNamedPipe(pipe: isize, overlapped: *mut c_void) -> i32;
     fn WriteFile(
@@ -168,13 +168,17 @@ fn create_pipe() -> isize {
     let pipe = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
-            PIPE_ACCESS_DUPLEX,
+            PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
             1,
             8192,
-            8192,
             0,
-            if converted { &mut attributes } else { null_mut() },
+            0,
+            if converted {
+                (&mut attributes as *mut SecurityAttributes).cast::<c_void>()
+            } else {
+                null_mut()
+            },
         )
     };
 

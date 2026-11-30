@@ -152,8 +152,33 @@ extern "system" {
     ) -> i32;
 }
 
+const HRESULT_IO_PENDING: i32 = 0x8007_03E5_u32 as i32;
+
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: isize,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
+    fn CreateEventW(
+        security_attributes: *mut c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> isize;
+    fn ResetEvent(handle: isize) -> i32;
+    fn GetOverlappedResult(
+        file: isize,
+        overlapped: *mut Overlapped,
+        bytes_transferred: *mut u32,
+        wait: i32,
+    ) -> i32;
+    fn GetLastError() -> u32;
     fn CloseHandle(handle: isize) -> i32;
 }
 
@@ -264,17 +289,42 @@ impl DriverBridge {
         let mut packet: Box<KernelGetMessagePacket> =
             Box::new(unsafe { std::mem::zeroed() });
 
+        let event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
+        if event == 0 {
+            eprintln!("[内核] CreateEventW 失败，无法启动驱动决策工作线程");
+            return;
+        }
+
         println!("[内核] 驱动决策工作线程已就绪（\\FileBellPort）");
         loop {
+            unsafe {
+                std::ptr::write_bytes(packet.as_mut() as *mut KernelGetMessagePacket, 0, 1);
+                ResetEvent(event);
+            }
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: event,
+            };
             let hr = unsafe {
                 FilterGetMessage(
                     self.port,
                     (packet.as_mut() as *mut KernelGetMessagePacket) as *mut c_void,
                     std::mem::size_of::<KernelGetMessagePacket>() as u32,
-                    null_mut(),
+                    (&mut ov as *mut Overlapped) as *mut c_void,
                 )
             };
-            if hr < 0 {
+            if hr == HRESULT_IO_PENDING {
+                let mut transferred = 0u32;
+                let ok = unsafe { GetOverlappedResult(self.port, &mut ov, &mut transferred, 1) };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    eprintln!("[内核] GetOverlappedResult 退出：err={err}");
+                    break;
+                }
+            } else if hr < 0 {
                 eprintln!("[内核] FilterGetMessage 退出：HRESULT=0x{:08X}", hr as u32);
                 break;
             }
@@ -405,6 +455,7 @@ impl DriverBridge {
                 }
             }
         }
+        unsafe { CloseHandle(event) };
     }
 }
 
