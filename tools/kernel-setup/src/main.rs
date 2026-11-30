@@ -263,9 +263,9 @@ Copy-Item $srcSys $dstSys -Force
 
 & sc.exe query FileBell 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) {{
-    & sc.exe config FileBell type= filesys start= demand error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' 2>$null | Out-Null
+    & sc.exe config FileBell type= filesys start= system error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' 2>$null | Out-Null
 }} else {{
-    & sc.exe create FileBell type= filesys start= demand error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' 2>$null | Out-Null
+    & sc.exe create FileBell type= filesys start= system error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' 2>$null | Out-Null
 }}
 
 $svcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\FileBell'

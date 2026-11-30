@@ -47,10 +47,10 @@ Write-Host "已复制驱动到 $target"
 
 $query = & sc.exe query $serviceName 2>$null
 if ($LASTEXITCODE -eq 0) {
-    & sc.exe config $serviceName type= filesys start= demand error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' | Out-Null
+    & sc.exe config $serviceName type= filesys start= system error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'sc.exe config 失败' }
 } else {
-    & sc.exe create $serviceName type= filesys start= demand error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' | Out-Null
+    & sc.exe create $serviceName type= filesys start= system error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'sc.exe create 失败' }
 }
 
