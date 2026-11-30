@@ -4,7 +4,7 @@
     为开发测试虚拟机生成自签名测试证书，并对 FileBell.sys 执行测试签名。
 .DESCRIPTION
     Windows 11 开启 `bcdedit /set testsigning on` 后仍要求驱动带有测试证书签名。
-    本脚本在本地生成（或复用）FileBellTestCert.cer / .pfx，并用 WDK signtool.exe 签名。
+    本脚本在本地生成（或复用）filebell-local-selfsigned.cer，并用 WDK signtool.exe 签名。
 #>
 [CmdletBinding()]
 param(
@@ -39,7 +39,7 @@ if (-not $cert) {
 
 $certDir = Join-Path $root 'dist\driver-test'
 New-Item -ItemType Directory -Force $certDir | Out-Null
-$cerPath = Join-Path $certDir 'FileBellTest.cer'
+$cerPath = Join-Path $certDir 'filebell-local-selfsigned.cer'
 Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null
 
 Write-Host "==> 使用 signtool 签名 $sys" -ForegroundColor Cyan
@@ -57,6 +57,6 @@ Write-Host ""
 Write-Host "测试签名完成，虚拟机部署包已就绪：$certDir" -ForegroundColor Green
 Write-Host "虚拟机内步骤（管理员 PowerShell）：" -ForegroundColor Yellow
 Write-Host "  1. bcdedit /set testsigning on  （重启生效，且需关闭 Secure Boot）"
-Write-Host "  2. Import-Certificate -FilePath .\FileBellTest.cer -CertStoreLocation Cert:\LocalMachine\Root"
-Write-Host "  3. Import-Certificate -FilePath .\FileBellTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher"
+Write-Host "  2. Import-Certificate -FilePath .\filebell-local-selfsigned.cer -CertStoreLocation Cert:\LocalMachine\Root"
+Write-Host "  3. Import-Certificate -FilePath .\filebell-local-selfsigned.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher"
 Write-Host "  4. .\install-driver.ps1 && fltmc filters"
