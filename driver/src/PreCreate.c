@@ -10,29 +10,44 @@
 
 #include "FileBell.h"
 
-static FILEBELL_ACCESS_KIND ClassifyCreateAccess(_In_ ULONG DesiredAccess,
-                                                 _In_ ULONG CreateOptions)
+/*
+ * 区分真正的内容读写/删除 与 纯元数据查询（如 FILE_READ_ATTRIBUTES / READ_CONTROL / SYNCHRONIZE）。
+ * 返回 FALSE 表示纯元数据访问，内核直接放行，不触发用户态审批与审计刷屏。
+ */
+static BOOLEAN ClassifyCreateAccess(_In_ ULONG DesiredAccess,
+                                    _In_ ULONG CreateOptions,
+                                    _Out_ FILEBELL_ACCESS_KIND *OutKind)
 {
     ULONG disposition = (CreateOptions >> 24) & 0xFF;
 
     if (FlagOn(DesiredAccess, DELETE) ||
         FlagOn(CreateOptions, FILE_DELETE_ON_CLOSE)) {
-        return FILEBELL_ACCESS_DELETE;
+        *OutKind = FILEBELL_ACCESS_DELETE;
+        return TRUE;
     }
 
     // MAXIMUM_ALLOWED / GENERIC_ALL 可能隐含写权限，归为 WRITE 走更严格的策略。
     if (FlagOn(DesiredAccess,
                FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
-               FILE_WRITE_ATTRIBUTES | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE |
+               WRITE_DAC | WRITE_OWNER | GENERIC_WRITE |
                MAXIMUM_ALLOWED | GENERIC_ALL) ||
         disposition == FILE_SUPERSEDE ||
         disposition == FILE_CREATE ||
         disposition == FILE_OVERWRITE ||
         disposition == FILE_OVERWRITE_IF) {
-        return FILEBELL_ACCESS_WRITE;
+        *OutKind = FILEBELL_ACCESS_WRITE;
+        return TRUE;
     }
 
-    return FILEBELL_ACCESS_READ;
+    if (FlagOn(DesiredAccess,
+               FILE_READ_DATA | FILE_EXECUTE | GENERIC_READ | GENERIC_EXECUTE)) {
+        *OutKind = FILEBELL_ACCESS_READ;
+        return TRUE;
+    }
+
+    /* 仅请求 FILE_READ_ATTRIBUTES / READ_CONTROL / SYNCHRONIZE / FILE_READ_EA 等元数据，不读不写内容 */
+    *OutKind = FILEBELL_ACCESS_READ;
+    return FALSE;
 }
 
 static NTSTATUS FileBellGetNameInfoSafe(_In_ PFLT_CALLBACK_DATA Data,
@@ -121,9 +136,16 @@ FLT_PREOP_CALLBACK_STATUS FileBellPreCreate(_Inout_ PFLT_CALLBACK_DATA Data,
     }
 
     if (policy == FILEBELL_POLICY_ASK) {
-        FILEBELL_ACCESS_KIND kind = ClassifyCreateAccess(desiredAccess, createOptions);
+        FILEBELL_ACCESS_KIND kind = FILEBELL_ACCESS_READ;
         ULONG disposition = (createOptions >> 24) & 0xFF;
-        FILEBELL_DECISION decision = FileBellPortAskUserMode(
+        FILEBELL_DECISION decision;
+
+        if (!ClassifyCreateAccess(desiredAccess, createOptions, &kind)) {
+            FltReleaseFileNameInformation(nameInfo);
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+
+        decision = FileBellPortAskUserMode(
             pid,
             desiredAccess,
             disposition,
