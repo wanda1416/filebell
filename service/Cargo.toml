@@ -2,6 +2,7 @@
 name = "filebell-service"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Filebell 后台服务：ETW 进程链与文件采集、SQLite 策略审计库与热生效控制面"
 
 [dependencies]
