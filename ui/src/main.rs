@@ -90,7 +90,6 @@ fn add_tray_icon(hwnd: HWND, icon: HICON) {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = WM_TRAYICON;
     data.hIcon = icon;
-    copy_wide(&mut data.szTip, "Filebell · 运行中（仅提示，不拦截）");
     copy_wide(&mut data.szTip, "Filebell · 文件门铃运行中");
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &data);
@@ -175,13 +174,14 @@ fn remove_tray_icon(hwnd: HWND) {
 }
 
 fn show_about(hwnd: HWND) {
-    let text = wide(
-        "Filebell 0.2.0 · 文件门铃\r\n\r\n\
+    let text = wide(&format!(
+        "Filebell {} · 文件门铃\r\n\r\n\
          原生双进程低内存架构（纯 Win32 托盘常驻约 9MB，主窗口关窗即释放内存）。\r\n\
          · 默认模式：用户态 ETW 观察提示与 SQLite 审计\r\n\
-         · 内核保护模式：配合独立自签名工具加载 Minifilter 驱动，支持实时审批拦截\r\n\r\n\
+         · 内核保护模式（实验）：需本地自签名加载 Minifilter 驱动，默认不启用\r\n\r\n\
          数据与日志目录：%ProgramData%\\Filebell",
-    );
+        env!("CARGO_PKG_VERSION")
+    ));
     let caption = wide("关于 Filebell");
 
     unsafe {

@@ -520,11 +520,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 block_inline_always,
                 ignore_windows_shell_noise,
             };
-            let autostart_res = set_autostart_task(autostart_minimized);
             match control::update_settings(&settings) {
                 Ok(()) => {
                     st.borrow_mut().settings = Some(settings);
-                    match autostart_res {
+                    match set_autostart_task(autostart_minimized) {
                         Ok(()) => set_toast(&ui, "全局设置已保存并热生效", false),
                         Err(e) => set_toast(&ui, &format!("服务设置已生效，但开机自启更新失败：{e}"), true),
                     }
