@@ -510,6 +510,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let max_db_mb = ui.get_set_max_db_mb().trim().parse::<i64>().unwrap_or(100);
             let block_inline_always = ui.get_set_block_inline_always();
             let ignore_windows_shell_noise = ui.get_set_ignore_win_shell_noise();
+            let autostart_minimized = ui.get_set_autostart_minimized();
 
             let settings = GlobalSettings {
                 interpreters,
@@ -519,10 +520,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 block_inline_always,
                 ignore_windows_shell_noise,
             };
+            let autostart_res = set_autostart_task(autostart_minimized);
             match control::update_settings(&settings) {
                 Ok(()) => {
                     st.borrow_mut().settings = Some(settings);
-                    set_toast(&ui, "全局设置已保存并热生效", false);
+                    match autostart_res {
+                        Ok(()) => set_toast(&ui, "全局设置已保存并热生效", false),
+                        Err(e) => set_toast(&ui, &format!("服务设置已生效，但开机自启更新失败：{e}"), true),
+                    }
                 }
                 Err(e) => set_toast(&ui, &e, true),
             }
@@ -786,6 +791,7 @@ fn refresh_settings(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
         ui.set_set_ignore_win_shell_noise(settings.ignore_windows_shell_noise);
         state.borrow_mut().settings = Some(settings);
     }
+    ui.set_set_autostart_minimized(query_autostart_task());
 }
 
 fn to_audit_item(e: &AuditEvent, selected: bool) -> AuditItem {
@@ -883,7 +889,68 @@ fn policy_tone(p: &str) -> i32 {
     }
 }
 
+fn query_autostart_task() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", "FilebellTray"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn set_autostart_task(enable: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if enable {
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("filebell.exe")))
+            .ok_or_else(|| "无法定位 filebell.exe 路径".to_string())?;
+        let tr = format!("\"{}\" --minimized", exe.display());
+        let out = std::process::Command::new("schtasks.exe")
+            .args([
+                "/Create",
+                "/F",
+                "/TN",
+                "FilebellTray",
+                "/TR",
+                &tr,
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "HIGHEST",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("调用 schtasks 失败：{e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err("需要管理员权限以创建高权限计划任务".to_string())
+        }
+    } else {
+        let _ = std::process::Command::new("schtasks.exe")
+            .args(["/Delete", "/F", "/TN", "FilebellTray"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        Ok(())
+    }
+}
+
 fn set_toast(ui: &AppWindow, msg: &str, is_error: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TOAST_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TOAST_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     ui.set_toast_text(msg.into());
     ui.set_toast_is_error(is_error);
+    let weak = ui.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
+        if TOAST_SEQ.load(Ordering::Relaxed) == seq {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_toast_text("".into());
+            }
+        }
+    });
 }

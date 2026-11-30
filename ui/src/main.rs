@@ -27,12 +27,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW, MessageBoxW,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW, MessageBoxW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
     TrackPopupMenu, TranslateMessage, HCURSOR, HICON, IDI_APPLICATION, MB_ICONINFORMATION, MB_OK,
     MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
-    WS_OVERLAPPED,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSW, WS_OVERLAPPED,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -91,7 +91,7 @@ fn add_tray_icon(hwnd: HWND, icon: HICON) {
     data.uCallbackMessage = WM_TRAYICON;
     data.hIcon = icon;
     copy_wide(&mut data.szTip, "Filebell · 运行中（仅提示，不拦截）");
-
+    copy_wide(&mut data.szTip, "Filebell · 文件门铃运行中");
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &data);
     }
@@ -176,11 +176,11 @@ fn remove_tray_icon(hwnd: HWND) {
 
 fn show_about(hwnd: HWND) {
     let text = wide(
-        "Filebell 0.1.0（观察模式）\r\n\r\n\
-         当前只监控提示，不拦截任何文件访问。\r\n\
-         受保护目录中的文件被打开后，这里会弹出气泡，同时写入日志。\r\n\r\n\
-         运行方式：ETW 用户态采集，不加载驱动。\r\n\
-         日志位置：%ProgramData%\\Filebell\\logs",
+        "Filebell 0.2.0 · 文件门铃\r\n\r\n\
+         原生双进程低内存架构（纯 Win32 托盘常驻约 9MB，主窗口关窗即释放内存）。\r\n\
+         · 默认模式：用户态 ETW 观察提示与 SQLite 审计\r\n\
+         · 内核保护模式：配合独立自签名工具加载 Minifilter 驱动，支持实时审批拦截\r\n\r\n\
+         数据与日志目录：%ProgramData%\\Filebell",
     );
     let caption = wide("关于 Filebell");
 
@@ -342,6 +342,7 @@ fn show_menu(hwnd: HWND) {
         );
 
         let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
         match command.0 as usize {
             IDM_EXIT => {

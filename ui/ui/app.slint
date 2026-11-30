@@ -180,6 +180,7 @@ export component AppWindow inherits Window {
     in-out property <string> set-max-db-mb: "100";
     in-out property <bool> set-block-inline-always: true;
     in-out property <bool> set-ignore-win-shell-noise: true;
+    in-out property <bool> set-autostart-minimized: false;
 
     // 二级弹层 1：目录添加 / 编辑
     in-out property <bool> dir-modal-open: false;
@@ -1071,6 +1072,11 @@ export component AppWindow inherits Window {
                             CheckBox {
                                 text: "自动放行 Windows 外壳常规探测（explorer.exe 探测 desktop.ini / folder.jpg / folder.gif / thumbs.db 等）";
                                 checked <=> root.set-ignore-win-shell-noise;
+                            }
+
+                            CheckBox {
+                                text: "开机自动启动并最小化到托盘（通过高权限计划任务，日常免二次 UAC）";
+                                checked <=> root.set-autostart-minimized;
                             }
                         }
                     }
