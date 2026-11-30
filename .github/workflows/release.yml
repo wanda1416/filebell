@@ -1,0 +1,230 @@
+name: Release
+
+# 版本标签直接用版本号，不带 v 前缀（与 lvjiang 一致）：0.1.0 / 0.1.0-rc.1
+on:
+  push:
+    tags:
+      - "*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的版本标签，例如 0.1.0（不带 v 前缀）"
+        required: true
+        type: string
+
+# gh release create 需要创建 Release 与上传附件；其余权限保持只读。
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      # 发布门禁：标签必须是版本号、三处 Cargo.toml 版本一致、CHANGELOG 有对应条目。
+      # 任何一条不满足都直接失败，避免打出一个「代码版本和标签对不上」的 Release。
+      - name: Validate tag, versions and changelog
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)*$ ]]; then
+            echo "标签 $tag 不是合法版本号（示例：0.1.0 / 0.1.0-rc.1，不带 v 前缀）" >&2
+            exit 1
+          fi
+
+          for file in service/Cargo.toml ui/Cargo.toml tools/kernel-setup/Cargo.toml; do
+            version=$(grep -m1 '^version' "$file" | cut -d'"' -f2)
+            if [[ "$version" != "$tag" ]]; then
+              echo "$file 的版本 $version 与标签 $tag 不一致" >&2
+              exit 1
+            fi
+          done
+
+          python3 - "$tag" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          tag = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.S | re.M)
+          match = pattern.search(text)
+          if not match or not match.group(1).strip():
+              raise SystemExit(f"CHANGELOG.md 缺少 [{tag}] 条目或内容为空")
+          pathlib.Path("notes.md").write_text(match.group(1).strip() + "\n", encoding="utf-8")
+          PY
+
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$tag" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "发布说明已生成（$(wc -c < notes.md) 字节）"
+
+      - name: Retain release notes for the publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: notes.md
+          if-no-files-found: error
+
+  build:
+    needs: validate
+    runs-on: windows-2022
+    env:
+      CARGO_TERM_COLOR: always
+      RELEASE_TAG: ${{ needs.validate.outputs.version }}
+    steps:
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            service -> target
+            ui -> target
+            tools/kernel-setup -> target
+
+      # 发布闸门：测试不过不允许出包。
+      - name: Test service
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path service\Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "service 测试失败（exit $LASTEXITCODE）" }
+
+      - name: Test ui
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path ui\Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "ui 测试失败（exit $LASTEXITCODE）" }
+
+      # 托管 runner 没有 WDK，编译不了未签名驱动，也打不了内置驱动的内核工具，
+      # 因此发行包只含用户态观察模式；内核模式仍按 docs/BUILD.md 本地构建。
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup 安装失败（exit $LASTEXITCODE）" }
+
+      - name: Build installer (observe mode only)
+        shell: pwsh
+        run: .\scripts\package-release.ps1 -Version $env:RELEASE_TAG -SkipDriverBuild -SkipKernelTool
+
+      # 免安装版：三个 exe + 文档，解压即用。
+      - name: Package portable zip and checksums
+        id: assets
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_TAG
+          $setup = "dist\release\Filebell-Setup-$version-x64.exe"
+          if (-not (Test-Path $setup -PathType Leaf)) { throw "安装包未生成：$setup" }
+          if ((Get-Item $setup).Length -le 0) { throw "安装包为空：$setup" }
+
+          $stage = Join-Path $env:RUNNER_TEMP 'filebell-portable'
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          foreach ($name in @('filebell.exe', 'filebell-window.exe', 'filebell-service.exe')) {
+            $source = Join-Path 'dist' $name
+            if (-not (Test-Path $source -PathType Leaf)) { throw "缺少构建产物：$source" }
+            if ((Get-Item $source).Length -le 0) { throw "构建产物为空：$source" }
+            Copy-Item $source $stage -Force
+          }
+          Copy-Item README.md, CHANGELOG.md $stage -Force
+          Copy-Item docs $stage -Recurse -Force
+
+          $zip = "dist\Filebell-v$version-win64.zip"
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
+          if ((Get-Item $zip).Length -le 0) { throw "免安装包为空：$zip" }
+
+          $checksums = 'dist\SHA256SUMS.txt'
+          $lines = foreach ($path in @($setup, $zip)) {
+            $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $([IO.Path]::GetFileName($path))"
+          }
+          # 显式用 LF 落盘：校验和文件会在 Linux 的 publish 作业里被 sha256sum -c 读取，
+          # Windows 默认的 CRLF 会让文件名带上 \r 而匹配失败。
+          [IO.File]::WriteAllText(
+            (Join-Path $env:GITHUB_WORKSPACE $checksums),
+            (($lines -join "`n") + "`n"),
+            [Text.UTF8Encoding]::new($false)
+          )
+
+          "setup=$setup" >> $env:GITHUB_OUTPUT
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "checksums=$checksums" >> $env:GITHUB_OUTPUT
+
+      - name: Retain packages as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            ${{ steps.assets.outputs.setup }}
+            ${{ steps.assets.outputs.zip }}
+            ${{ steps.assets.outputs.checksums }}
+          if-no-files-found: error
+
+  publish:
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ needs.validate.outputs.version }}
+      IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+    steps:
+      - name: Download built packages and notes
+        uses: actions/download-artifact@v4
+        with:
+          path: incoming
+          merge-multiple: true
+
+      - name: Verify assets and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for name in "Filebell-Setup-${RELEASE_TAG}-x64.exe" "Filebell-v${RELEASE_TAG}-win64.zip"; do
+            [ -s "incoming/$name" ] || { echo "缺少产物：$name" >&2; exit 1; }
+            cp "incoming/$name" dist/
+          done
+          # 统一成 LF，避免历史产物携带 CRLF 时校验和匹配失败。
+          tr -d '\r' < incoming/SHA256SUMS.txt > dist/SHA256SUMS.txt
+          cp incoming/notes.md notes.md
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=(--latest)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            flags=(--prerelease --latest=false)
+          fi
+          gh release create "$RELEASE_TAG" \
+            dist/Filebell-Setup-*.exe \
+            dist/Filebell-v*-win64.zip \
+            dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Filebell ${RELEASE_TAG}" \
+            --notes-file notes.md \
+            "${flags[@]}"

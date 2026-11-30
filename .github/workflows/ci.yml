@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# CI 只读：不发布、不改仓库。
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  user-mode:
+    # 与目标平台一致；固定 windows-2022 而不是 windows-latest，避免 runner 镜像漂移引入未知变量。
+    runs-on: windows-2022
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # service / ui / tools 是三个独立 workspace，缓存需要逐个声明，否则只缓存其中一个 target。
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            service -> target
+            ui -> target
+            tools/kernel-setup -> target
+
+      # 脚本是本仓库的主要入口（构建/打包/部署），语法错误要在 CI 就暴露，而不是等到出包时。
+      - name: Check PowerShell scripts parse
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem scripts -Filter *.ps1 -Recurse | ForEach-Object {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object {
+                Write-Host "::error file=$($_.Extent.File),line=$($_.Extent.StartLineNumber)::$($_.Message)"
+              }
+              $failed = $true
+            }
+          }
+          if ($failed) { throw '存在语法错误的 PowerShell 脚本' }
+
+      # 先测后编：单元测试是 debug 构建，比 release 快；release 构建单独跑一遍，覆盖打包脚本依赖的产物路径。
+      - name: Test service
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path service\Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "service 测试失败（exit $LASTEXITCODE）" }
+
+      - name: Test ui
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path ui\Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "ui 测试失败（exit $LASTEXITCODE）" }
+
+      # 驱动（driver/）需要 WDK 与测试签名环境，托管 runner 不预装 WDK，因此不在 CI 编译；
+      # 驱动的编译验证按 docs/BUILD.md 在本机 / 测试签名虚拟机完成。
+      - name: Build user-mode binaries (release)
+        shell: pwsh
+        run: .\scripts\build.ps1 -Configuration release
+
+      - name: Verify artifacts
+        shell: pwsh
+        run: |
+          foreach ($name in @('filebell.exe', 'filebell-window.exe', 'filebell-service.exe')) {
+            $path = Join-Path 'dist' $name
+            if (-not (Test-Path $path -PathType Leaf)) { throw "缺少产物：$path" }
+            if ((Get-Item $path).Length -le 0) { throw "产物为空：$path" }
+          }
+          Write-Host '用户态产物齐全：dist\filebell.exe / filebell-window.exe / filebell-service.exe'
