@@ -3,8 +3,8 @@
  *
  * 职责：
  *   - 接受 filebell-service.exe 单连接（MaxConnections = 1，仅 SYSTEM/Admin 可连）；
+ *   - 使用 EX_RUNDOWN_REF 保护在途 FltSendMessage，彻底消除并发断连时的端口指针 UAF；
  *   - 接收用户态下发的动态受保护目录表（FILEBELL_MSG_SYNC_DIRS）；
- *   - 将命中 PROTECT 目录的请求通过 FltSendMessage（带 30 秒超时）发送给服务决策；
  *   - 记录客户端 PID，防止服务进程自身 I/O 递归死锁。
  */
 
@@ -14,6 +14,8 @@ static PFLT_PORT gServerPort = NULL;
 static PFLT_PORT gClientPort = NULL;
 static HANDLE gClientProcessId = NULL;
 static EX_PUSH_LOCK gPortLock;
+static EX_RUNDOWN_REF gClientRundown;
+static BOOLEAN gRundownActive = FALSE;
 static LONG64 gNextRequestId = 0;
 static BOOLEAN gPortInitialized = FALSE;
 
@@ -34,6 +36,8 @@ static NTSTATUS FileBellPortConnect(_In_ PFLT_PORT ClientPort,
         FltReleasePushLock(&gPortLock);
         return STATUS_CONNECTION_REFUSED;
     }
+    ExInitializeRundownProtection(&gClientRundown);
+    gRundownActive = TRUE;
     gClientPort = ClientPort;
     gClientProcessId = PsGetCurrentProcessId();
     FltReleasePushLock(&gPortLock);
@@ -46,6 +50,7 @@ static NTSTATUS FileBellPortConnect(_In_ PFLT_PORT ClientPort,
 static VOID FileBellPortDisconnect(_In_opt_ PVOID ConnectionCookie)
 {
     PFLT_PORT portToClose = NULL;
+    BOOLEAN waitRundown = FALSE;
 
     UNREFERENCED_PARAMETER(ConnectionCookie);
 
@@ -53,10 +58,19 @@ static VOID FileBellPortDisconnect(_In_opt_ PVOID ConnectionCookie)
     portToClose = gClientPort;
     gClientPort = NULL;
     gClientProcessId = NULL;
+    if (gRundownActive) {
+        waitRundown = TRUE;
+        gRundownActive = FALSE;
+    }
     FltReleasePushLock(&gPortLock);
 
     if (portToClose != NULL && gFileBellFilterHandle != NULL) {
+        /* 先关闭客户端端口唤醒在途 FltSendMessage，再等待所有引用释放，彻底防止 UAF */
         FltCloseClientPort(gFileBellFilterHandle, &portToClose);
+    }
+
+    if (waitRundown) {
+        ExWaitForRundownProtectionRelease(&gClientRundown);
     }
 
     DbgPrint("FileBell: service disconnected\n");
@@ -105,8 +119,10 @@ NTSTATUS FileBellPortInitialize(_In_ PFLT_FILTER Filter)
     UNICODE_STRING portName;
 
     FltInitializePushLock(&gPortLock);
+    gRundownActive = FALSE;
     gPortInitialized = TRUE;
 
+    /* FltBuildDefaultSecurityDescriptor 仅授予 SYSTEM 与 Administrators 访问权限 */
     status = FltBuildDefaultSecurityDescriptor(&sd, FLT_PORT_ALL_ACCESS);
     if (!NT_SUCCESS(status)) {
         FltDeletePushLock(&gPortLock);
@@ -155,9 +171,6 @@ VOID FileBellPortUninitialize(VOID)
     }
 
     FileBellPortDisconnect(NULL);
-    // 注意：不在这里删除 gPortLock。FltUnregisterFilter 之前仍可能有在途
-    // pre-create 回调查阅 gPortLock，删锁会 UAF；改由 FileBellPortCleanup 在
-    // FltUnregisterFilter 返回后释放。
 }
 
 VOID FileBellPortCleanup(VOID)
@@ -213,6 +226,7 @@ FILEBELL_DECISION FileBellPortAskUserMode(_In_ HANDLE ProcessId,
                                           _In_ PCUNICODE_STRING FullNtPath)
 {
     PFLT_PORT clientPort = NULL;
+    BOOLEAN acquired = FALSE;
     FILEBELL_ACCESS_REQUEST *req = NULL;
     FILEBELL_ACCESS_REPLY reply;
     ULONG replyLen = sizeof(reply);
@@ -224,17 +238,21 @@ FILEBELL_DECISION FileBellPortAskUserMode(_In_ HANDLE ProcessId,
         return FILEBELL_DECISION_DENY;
     }
 
-    /* 必须在 PASSIVE_LEVEL 才能安全调用 FltSendMessage */
     if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
         return FILEBELL_DECISION_DENY;
     }
 
     FltAcquirePushLockShared(&gPortLock);
-    clientPort = gClientPort;
+    if (gClientPort != NULL && gRundownActive) {
+        if (ExAcquireRundownProtection(&gClientRundown)) {
+            clientPort = gClientPort;
+            acquired = TRUE;
+        }
+    }
     FltReleasePushLock(&gPortLock);
 
-    if (clientPort == NULL) {
-        /* PROTECT 目录在服务未连接时按 fail-closed 拒绝 */
+    if (!acquired || clientPort == NULL) {
+        /* PROTECT 目录在服务未连接或正在断连时按 fail-closed 拒绝 */
         return FILEBELL_DECISION_DENY;
     }
 
@@ -243,6 +261,7 @@ FILEBELL_DECISION FileBellPortAskUserMode(_In_ HANDLE ProcessId,
         sizeof(FILEBELL_ACCESS_REQUEST),
         FILEBELL_POOL_TAG);
     if (req == NULL) {
+        ExReleaseRundownProtection(&gClientRundown);
         return FILEBELL_DECISION_DENY;
     }
 
@@ -260,8 +279,8 @@ FILEBELL_DECISION FileBellPortAskUserMode(_In_ HANDLE ProcessId,
     CopyUnicodeToFixedBuffer(req->FilePath, FILEBELL_MAX_FILE_PATH_CHARS, FullNtPath);
 
     RtlZeroMemory(&reply, sizeof(reply));
-    /* 30 秒超时（相对时间，负值表示 100ns 单位） */
-    timeout.QuadPart = -30LL * 10 * 1000 * 1000;
+    /* 15 秒超时（相对时间，负值表示 100ns 单位） */
+    timeout.QuadPart = -15LL * 10 * 1000 * 1000;
 
     status = FltSendMessage(gFileBellFilterHandle,
                             &clientPort,
@@ -270,6 +289,8 @@ FILEBELL_DECISION FileBellPortAskUserMode(_In_ HANDLE ProcessId,
                             &reply,
                             &replyLen,
                             &timeout);
+
+    ExReleaseRundownProtection(&gClientRundown);
 
     if (NT_SUCCESS(status) &&
         status != STATUS_TIMEOUT &&
