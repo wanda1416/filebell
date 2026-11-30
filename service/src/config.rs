@@ -197,6 +197,55 @@ pub fn path_matches(path_lower: &str, prefix_lower: &str) -> bool {
     rest.starts_with('\\') && rest.len() > 1
 }
 
+/// 零递归双指针通配符匹配（`*` 与 `?`，忽略 ASCII/Unicode 大小写），与内核 `FileBellWildcardMatch` 语义一致。
+pub fn wildcard_match_ci(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().flat_map(|c| c.to_uppercase()).collect();
+    let p: Vec<char> = pattern.chars().flat_map(|c| c.to_uppercase()).collect();
+
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            pi += 1;
+            match_idx = ti;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// 按分号或逗号分隔的文件名通配符匹配（空串表示匹配目录下全部文件）。
+pub fn matches_file_patterns(file_path: &str, pattern_list: &str) -> bool {
+    let trimmed = pattern_list.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let file_name = file_path.rsplit(['\\', '/']).next().unwrap_or(file_path);
+    if file_name.is_empty() {
+        return false;
+    }
+    trimmed
+        .split([';', ','])
+        .map(str::trim)
+        .filter(|pat| !pat.is_empty())
+        .any(|pat| wildcard_match_ci(file_name, pat))
+}
+
 pub fn default_config_path() -> PathBuf {
     match std::env::var("ProgramData") {
         Ok(dir) if !dir.is_empty() => Path::new(&dir).join("Filebell").join("config.ini"),
@@ -242,5 +291,15 @@ mod tests {
     fn fallback_protect_when_missing() {
         let config = Config::parse("mode = observe\n").expect("应可解析");
         assert_eq!(config.protect, vec!["c:\\filebelltest"]);
+    }
+
+    #[test]
+    fn wildcard_patterns_match_case_insensitively() {
+        assert!(matches_file_patterns(r"C:\Secret\prod.env", ""));
+        assert!(matches_file_patterns(r"C:\Secret\.ENV", "*.env;*.pem"));
+        assert!(matches_file_patterns(r"C:\Secret\id_rsa.PEM", "*.env, *.pem"));
+        assert!(!matches_file_patterns(r"C:\Secret\readme.md", "*.env;*.pem"));
+        assert!(matches_file_patterns(r"C:\Secret\doc1.docx", "doc?.docx"));
+        assert!(!matches_file_patterns(r"C:\Secret\doc12.docx", "doc?.docx"));
     }
 }

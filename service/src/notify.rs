@@ -163,6 +163,8 @@ fn create_pipe() -> isize {
 
     if converted {
         attributes.descriptor = descriptor;
+    } else {
+        return INVALID_HANDLE_VALUE;
     }
 
     let pipe = unsafe {
@@ -174,11 +176,7 @@ fn create_pipe() -> isize {
             8192,
             0,
             0,
-            if converted {
-                (&mut attributes as *mut SecurityAttributes).cast::<c_void>()
-            } else {
-                null_mut()
-            },
+            (&mut attributes as *mut SecurityAttributes).cast::<c_void>(),
         )
     };
 

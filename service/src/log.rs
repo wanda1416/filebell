@@ -60,7 +60,32 @@ impl AlertLog {
 
         self.file = Some(file);
         self.day = day.to_string();
+        prune_old_csv_logs(&self.dir, 30);
         Ok(())
+    }
+}
+
+fn prune_old_csv_logs(dir: &PathBuf, retention_days: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("alerts-") && n.ends_with(".csv"))
+                .unwrap_or(false)
+        })
+        .collect();
+    if files.len() <= retention_days {
+        return;
+    }
+    files.sort();
+    let to_remove = files.len().saturating_sub(retention_days);
+    for old in files.into_iter().take(to_remove) {
+        let _ = fs::remove_file(old);
     }
 }
 

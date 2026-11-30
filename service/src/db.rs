@@ -21,6 +21,8 @@ pub struct ProtectedDir {
     pub id: i64,
     pub path: String,
     pub path_lower: String,
+    #[serde(default)]
+    pub file_patterns: String,
     pub mode: String,
     pub enabled: bool,
     pub note: String,
@@ -69,6 +71,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ttl_secs() -> u32 {
+    30
+}
+
+fn default_timeout_ms() -> u32 {
+    35_000
+}
+
 const WINDOWS_SHELL_PROCESSES: &[&str] = &[
     "explorer.exe",
     "searchindexer.exe",
@@ -100,6 +110,18 @@ pub struct GlobalSettings {
     pub block_inline_always: bool,
     #[serde(default = "default_true")]
     pub ignore_windows_shell_noise: bool,
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub kernel_intercept_truncate: bool,
+    #[serde(default = "default_true")]
+    pub kernel_enable_fast_cache: bool,
+    #[serde(default = "default_ttl_secs")]
+    pub kernel_fast_cache_ttl_secs: u32,
+    #[serde(default)]
+    pub kernel_fail_open_no_service: bool,
+    #[serde(default = "default_timeout_ms")]
+    pub kernel_request_timeout_ms: u32,
 }
 
 impl Default for GlobalSettings {
@@ -116,6 +138,12 @@ impl Default for GlobalSettings {
             max_db_mb: 100,
             block_inline_always: true,
             ignore_windows_shell_noise: true,
+            exclude_dirs: Vec::new(),
+            kernel_intercept_truncate: true,
+            kernel_enable_fast_cache: true,
+            kernel_fast_cache_ttl_secs: 30,
+            kernel_fail_open_no_service: false,
+            kernel_request_timeout_ms: 35_000,
         }
     }
 }
@@ -123,6 +151,10 @@ impl Default for GlobalSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverviewStats {
     pub mode: String,
+    #[serde(default)]
+    pub driver_connected: bool,
+    #[serde(default)]
+    pub fast_cache_hits: u64,
     pub total_dirs: i64,
     pub enabled_dirs: i64,
     pub today_hits: i64,
@@ -150,10 +182,29 @@ pub struct RuntimeSnapshot {
 
 impl RuntimeSnapshot {
     pub fn match_dir(&self, dos_path_lower: &str) -> Option<&ProtectedDir> {
-        self.dirs
+        let best_exclude_len = self
+            .settings
+            .exclude_dirs
+            .iter()
+            .filter_map(|raw| normalize_dir_prefix_lower(raw))
+            .filter(|ex| config::path_matches(dos_path_lower, ex))
+            .map(|ex| ex.len())
+            .max();
+
+        let best_dir = self
+            .dirs
             .iter()
             .filter(|d| d.enabled)
-            .find(|d| config::path_matches(dos_path_lower, &d.path_lower))
+            .filter(|d| config::path_matches(dos_path_lower, &d.path_lower))
+            .filter(|d| config::matches_file_patterns(dos_path_lower, &d.file_patterns))
+            .max_by_key(|d| d.path_lower.len())?;
+
+        if let Some(ex_len) = best_exclude_len {
+            if ex_len >= best_dir.path_lower.len() {
+                return None;
+            }
+        }
+        Some(best_dir)
     }
 
     pub fn is_ignored_process(&self, exe_name: &str) -> bool {
@@ -189,81 +240,98 @@ pub enum ProtectEval {
     Ask(&'static str),
 }
 
+fn rule_matches_actor(rule: &ActorRule, actor: &ResolvedActor) -> bool {
+    let exe_lower = actor.exe_name.to_lowercase();
+    let path_lower = actor.exe_path.replace('/', "\\").to_lowercase();
+    let script_lower = actor.script_target.replace('/', "\\").to_lowercase();
+
+    match (actor.actor_type, rule.actor_type.as_str()) {
+        (ActorType::Exe, "exe") => rule.exe_path.replace('/', "\\").to_lowercase() == path_lower,
+        (ActorType::Script, "script") | (ActorType::Module, "module") => {
+            rule.exe_name.to_lowercase() == exe_lower
+                && !script_lower.is_empty()
+                && rule.script_path.replace('/', "\\").to_lowercase() == script_lower
+        }
+        (ActorType::Inline, "inline") => rule.exe_name.to_lowercase() == exe_lower,
+        _ => false,
+    }
+}
+
 impl RuntimeSnapshot {
-    /// PROTECT 内核模式评估：按读 / 写删分别匹配主体规则。
+    /// PROTECT 内核模式评估：按读 / 写删分别匹配主体规则（拒绝优先）。
     pub fn evaluate_protect(
         &self,
         dir_id: i64,
         action: &str,
         actor: &ResolvedActor,
     ) -> ProtectEval {
-        let exe_lower = actor.exe_name.to_lowercase();
-        let path_lower = actor.exe_path.to_lowercase();
-        let script_lower = actor.script_target.to_lowercase();
+        let mut has_allow = false;
+        let mut has_ask = false;
+        let mut inline_guarded = false;
 
-        for rule in self.rules.iter().filter(|r| r.dir_id == dir_id) {
-            let matched = match (actor.actor_type, rule.actor_type.as_str()) {
-                (ActorType::Exe, "exe") => rule.exe_path.to_lowercase() == path_lower,
-                (ActorType::Script, "script") | (ActorType::Module, "module") => {
-                    rule.exe_name.to_lowercase() == exe_lower
-                        && !script_lower.is_empty()
-                        && rule.script_path.to_lowercase() == script_lower
-                }
-                (ActorType::Inline, "inline") => rule.exe_name.to_lowercase() == exe_lower,
-                _ => false,
+        for rule in self
+            .rules
+            .iter()
+            .filter(|r| r.dir_id == dir_id && rule_matches_actor(r, actor))
+        {
+            let policy = if action == "read" {
+                rule.read_policy.as_str()
+            } else {
+                rule.write_policy.as_str()
             };
-
-            if matched {
-                let policy = if action == "read" {
-                    rule.read_policy.as_str()
-                } else {
-                    rule.write_policy.as_str()
-                };
-                if policy == "deny" {
-                    return ProtectEval::Deny("rule_deny");
-                }
-                if actor.actor_type == ActorType::Inline && self.settings.block_inline_always {
-                    return ProtectEval::Ask("inline_ask");
-                }
-                return match policy {
-                    "allow" => ProtectEval::Allow("rule_allow"),
-                    _ => ProtectEval::Ask("rule_ask"),
-                };
+            if policy == "deny" {
+                return ProtectEval::Deny("rule_deny");
             }
+            if actor.actor_type == ActorType::Inline && self.settings.block_inline_always {
+                inline_guarded = true;
+                continue;
+            }
+            match policy {
+                "allow" => has_allow = true,
+                _ => has_ask = true,
+            }
+        }
+
+        if inline_guarded {
+            return ProtectEval::Ask("inline_ask");
+        }
+        if has_allow {
+            return ProtectEval::Allow("rule_allow");
+        }
+        if has_ask {
+            return ProtectEval::Ask("rule_ask");
         }
 
         // 未命中任何规则：走实时审批弹窗（无托盘连接时由调用方按 fail-closed 拒绝）
         ProtectEval::Ask("default_ask")
     }
 
-    /// 评估某目录对该执行者的策略；返回 `(decision, source, should_notify_tray)`。
+    /// 评估某目录对该执行者的策略；返回 `(decision, source, should_notify_tray)`（拒绝/询问优先）。
     pub fn evaluate_observe(&self, dir_id: i64, actor: &ResolvedActor) -> (&'static str, &'static str, bool) {
-        let exe_lower = actor.exe_name.to_lowercase();
-        let path_lower = actor.exe_path.to_lowercase();
-        let script_lower = actor.script_target.to_lowercase();
+        let mut matched_any = false;
+        let mut has_allow = false;
 
-        for rule in self.rules.iter().filter(|r| r.dir_id == dir_id) {
-            let matched = match (actor.actor_type, rule.actor_type.as_str()) {
-                (ActorType::Exe, "exe") => rule.exe_path.to_lowercase() == path_lower,
-                (ActorType::Script, "script") | (ActorType::Module, "module") => {
-                    rule.exe_name.to_lowercase() == exe_lower
-                        && !script_lower.is_empty()
-                        && rule.script_path.to_lowercase() == script_lower
-                }
-                (ActorType::Inline, "inline") => rule.exe_name.to_lowercase() == exe_lower,
-                _ => false,
-            };
-
-            if matched {
-                // 内联脚本若开启禁止永久放行，强制视为提示告警。
-                if actor.actor_type == ActorType::Inline && self.settings.block_inline_always {
-                    return ("observed", "inline_guard", true);
-                }
-                if rule.read_policy == "allow" {
-                    return ("allowed", "rule_allow", false);
-                }
+        for rule in self
+            .rules
+            .iter()
+            .filter(|r| r.dir_id == dir_id && rule_matches_actor(r, actor))
+        {
+            matched_any = true;
+            if actor.actor_type == ActorType::Inline && self.settings.block_inline_always {
+                return ("observed", "inline_guard", true);
+            }
+            if rule.read_policy == "deny" {
+                return ("observed", "rule_deny", true);
+            }
+            if rule.read_policy == "allow" {
+                has_allow = true;
+            } else {
                 return ("observed", "rule_ask", true);
             }
+        }
+
+        if matched_any && has_allow {
+            return ("allowed", "rule_allow", false);
         }
 
         ("observed", "default", true)
@@ -305,6 +373,7 @@ impl Database {
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  path TEXT NOT NULL UNIQUE,
                  path_lower TEXT NOT NULL UNIQUE,
+                 file_patterns TEXT NOT NULL DEFAULT '',
                  mode TEXT NOT NULL DEFAULT 'observe',
                  enabled INTEGER NOT NULL DEFAULT 1,
                  note TEXT NOT NULL DEFAULT '',
@@ -361,8 +430,31 @@ impl Database {
             conn,
             writes_since_prune: 0,
         };
+        db.migrate_schema()?;
         db.seed_or_migrate(legacy_config_path)?;
         Ok(db)
+    }
+
+    fn migrate_schema(&self) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(protected_dirs)")
+            .map_err(|e| e.to_string())?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        let has_patterns = cols
+            .flatten()
+            .any(|name| name.eq_ignore_ascii_case("file_patterns"));
+        if !has_patterns {
+            self.conn
+                .execute(
+                    "ALTER TABLE protected_dirs ADD COLUMN file_patterns TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 protected_dirs.file_patterns 失败：{e}"))?;
+        }
+        Ok(())
     }
 
     fn seed_or_migrate(&mut self, legacy_config_path: Option<&Path>) -> Result<(), String> {
@@ -423,7 +515,7 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT d.id, d.path, d.path_lower, d.mode, d.enabled, d.note,
+                "SELECT d.id, d.path, d.path_lower, d.file_patterns, d.mode, d.enabled, d.note,
                         (SELECT COUNT(*) FROM actor_rules r WHERE r.dir_id = d.id) AS rule_count,
                         (SELECT COALESCE(SUM(a.hit_count), 0) FROM audit_events a WHERE a.dir_id = d.id AND a.ts LIKE ?1) AS today_hits
                  FROM protected_dirs d
@@ -437,11 +529,12 @@ impl Database {
                     id: row.get(0)?,
                     path: row.get(1)?,
                     path_lower: row.get(2)?,
-                    mode: row.get(3)?,
-                    enabled: row.get::<_, i64>(4)? != 0,
-                    note: row.get(5)?,
-                    rule_count: row.get(6)?,
-                    today_hits: row.get(7)?,
+                    file_patterns: row.get(3)?,
+                    mode: row.get(4)?,
+                    enabled: row.get::<_, i64>(5)? != 0,
+                    note: row.get(6)?,
+                    rule_count: row.get(7)?,
+                    today_hits: row.get(8)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -454,13 +547,24 @@ impl Database {
     }
 
     pub fn add_dir(&self, raw_path: &str, mode: &str, note: &str) -> Result<ProtectedDir, String> {
+        self.add_dir_with_patterns(raw_path, "", mode, note)
+    }
+
+    pub fn add_dir_with_patterns(
+        &self,
+        raw_path: &str,
+        file_patterns: &str,
+        mode: &str,
+        note: &str,
+    ) -> Result<ProtectedDir, String> {
         let (display_path, path_lower) = normalize_display_and_lower(raw_path)?;
         let mode = normalize_mode(mode);
+        let patterns = normalize_patterns(file_patterns);
         self.conn
             .execute(
-                "INSERT INTO protected_dirs (path, path_lower, mode, enabled, note, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 1, ?4, datetime('now','localtime'), datetime('now','localtime'))",
-                params![display_path, path_lower, mode, note.trim()],
+                "INSERT INTO protected_dirs (path, path_lower, file_patterns, mode, enabled, note, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, datetime('now','localtime'), datetime('now','localtime'))",
+                params![display_path, path_lower, patterns, mode, note.trim()],
             )
             .map_err(|e| format!("添加目录失败（可能已存在）：{e}"))?;
 
@@ -469,6 +573,7 @@ impl Database {
             id,
             path: display_path,
             path_lower,
+            file_patterns: patterns,
             mode: mode.to_string(),
             enabled: true,
             note: note.trim().to_string(),
@@ -481,19 +586,21 @@ impl Database {
         &self,
         id: i64,
         raw_path: &str,
+        file_patterns: &str,
         mode: &str,
         enabled: bool,
         note: &str,
     ) -> Result<(), String> {
         let (display_path, path_lower) = normalize_display_and_lower(raw_path)?;
         let mode = normalize_mode(mode);
+        let patterns = normalize_patterns(file_patterns);
         self.conn
             .execute(
                 "UPDATE protected_dirs
-                 SET path = ?1, path_lower = ?2, mode = ?3, enabled = ?4, note = ?5,
+                 SET path = ?1, path_lower = ?2, file_patterns = ?3, mode = ?4, enabled = ?5, note = ?6,
                      updated_at = datetime('now','localtime')
-                 WHERE id = ?6",
-                params![display_path, path_lower, mode, enabled as i64, note.trim(), id],
+                 WHERE id = ?7",
+                params![display_path, path_lower, patterns, mode, enabled as i64, note.trim(), id],
             )
             .map_err(|e| format!("更新目录失败：{e}"))?;
         Ok(())
@@ -759,6 +866,8 @@ impl Database {
 
         Ok(OverviewStats {
             mode: "observe".to_string(),
+            driver_connected: false,
+            fast_cache_hits: 0,
             total_dirs,
             enabled_dirs,
             today_hits,
@@ -806,6 +915,30 @@ impl Database {
                 "ignore_windows_shell_noise" => {
                     settings.ignore_windows_shell_noise = pair.1 != "false" && pair.1 != "0";
                 }
+                "exclude_dirs" => {
+                    if let Ok(v) = serde_json::from_str(&pair.1) {
+                        settings.exclude_dirs = v;
+                    }
+                }
+                "kernel_intercept_truncate" => {
+                    settings.kernel_intercept_truncate = pair.1 != "false" && pair.1 != "0";
+                }
+                "kernel_enable_fast_cache" => {
+                    settings.kernel_enable_fast_cache = pair.1 != "false" && pair.1 != "0";
+                }
+                "kernel_fast_cache_ttl_secs" => {
+                    if let Ok(v) = pair.1.parse() {
+                        settings.kernel_fast_cache_ttl_secs = v;
+                    }
+                }
+                "kernel_fail_open_no_service" => {
+                    settings.kernel_fail_open_no_service = pair.1 == "true" || pair.1 == "1";
+                }
+                "kernel_request_timeout_ms" => {
+                    if let Ok(v) = pair.1.parse() {
+                        settings.kernel_request_timeout_ms = v;
+                    }
+                }
                 _ => {}
             }
         }
@@ -832,6 +965,30 @@ impl Database {
             (
                 "ignore_windows_shell_noise",
                 if settings.ignore_windows_shell_noise { "true" } else { "false" }.to_string(),
+            ),
+            (
+                "exclude_dirs",
+                serde_json::to_string(&settings.exclude_dirs).unwrap_or_else(|_| "[]".to_string()),
+            ),
+            (
+                "kernel_intercept_truncate",
+                if settings.kernel_intercept_truncate { "true" } else { "false" }.to_string(),
+            ),
+            (
+                "kernel_enable_fast_cache",
+                if settings.kernel_enable_fast_cache { "true" } else { "false" }.to_string(),
+            ),
+            (
+                "kernel_fast_cache_ttl_secs",
+                settings.kernel_fast_cache_ttl_secs.clamp(5, 300).to_string(),
+            ),
+            (
+                "kernel_fail_open_no_service",
+                if settings.kernel_fail_open_no_service { "true" } else { "false" }.to_string(),
+            ),
+            (
+                "kernel_request_timeout_ms",
+                settings.kernel_request_timeout_ms.clamp(5000, 60000).to_string(),
             ),
         ];
 
@@ -880,6 +1037,30 @@ impl Database {
             "DELETE FROM audit_events WHERE ts < datetime('now', 'localtime', ?1)",
             [modifier],
         );
+
+        let max_bytes = (settings.max_db_mb.clamp(10, 1024) as u64) * 1024 * 1024;
+        let page_count: u64 = self
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u64;
+        let page_size: u64 = self
+            .conn
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(4096)
+            .max(0) as u64;
+        if page_count * page_size > max_bytes {
+            let total: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0))
+                .unwrap_or(0);
+            let batch = (total / 5).max(100);
+            let _ = self.conn.execute(
+                "DELETE FROM audit_events WHERE id IN (SELECT id FROM audit_events ORDER BY id ASC LIMIT ?1)",
+                [batch],
+            );
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         Ok(())
     }
 }
@@ -925,16 +1106,33 @@ fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEvent> {
     })
 }
 
+fn normalize_dir_prefix_lower(raw: &str) -> Option<String> {
+    normalize_display_and_lower(raw).ok().map(|(_, lower)| lower)
+}
+
+fn normalize_patterns(raw: &str) -> String {
+    raw.split([';', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 fn normalize_display_and_lower(raw: &str) -> Result<(String, String), String> {
     let value = raw.trim().trim_matches('"').trim();
     if value.is_empty() {
         return Err("目录路径不能为空".to_string());
     }
     let mut path = value.replace('/', "\\");
-    let is_absolute = path.starts_with("\\\\")
-        || (path.len() >= 3 && path.as_bytes()[1] == b':' && path.as_bytes()[2] == b'\\');
-    if !is_absolute {
-        return Err("受保护目录必须是绝对路径，例如 C:\\FileBellTest".to_string());
+    if path.starts_with("\\\\") {
+        return Err("暂不支持网络共享路径 (UNC)，请选择本地磁盘目录（如 D:\\Work）".to_string());
+    }
+    let is_local_abs = path.len() >= 3
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.as_bytes()[1] == b':'
+        && path.as_bytes()[2] == b'\\';
+    if !is_local_abs {
+        return Err("受保护目录必须是本机盘符绝对路径，例如 C:\\FileBellTest".to_string());
     }
     if path.split('\\').any(|seg| seg == "..") {
         return Err("受保护目录路径不能包含相对跳转段 \"..\"".to_string());
@@ -999,6 +1197,18 @@ fn harden_data_dir(dir: &Path) -> Result<(), String> {
         ));
     }
 
+    let db_file = dir.join("filebell.db");
+    if db_file.exists() {
+        let wide_db: Vec<u16> = db_file.as_os_str().encode_wide().chain(once(0)).collect();
+        let db_attrs = unsafe { GetFileAttributesW(wide_db.as_ptr()) };
+        if db_attrs != INVALID_FILE_ATTRIBUTES && (db_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "安全拒绝：数据库文件 {} 是重解析点，拒绝加载",
+                db_file.display()
+            ));
+        }
+    }
+
     let sddl: Vec<u16> = std::ffi::OsStr::new(DATA_DIR_SDDL)
         .encode_wide()
         .chain(once(0))
@@ -1019,7 +1229,7 @@ fn harden_data_dir(dir: &Path) -> Result<(), String> {
         if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) } != 0
             && present != 0
         {
-            let _ = unsafe {
+            let rc = unsafe {
                 SetNamedSecurityInfoW(
                     wide_path.as_mut_ptr(),
                     SE_FILE_OBJECT,
@@ -1030,6 +1240,9 @@ fn harden_data_dir(dir: &Path) -> Result<(), String> {
                     null_mut(),
                 )
             };
+            if rc != 0 {
+                eprintln!("警告：加固数据目录 {} ACL 失败（错误 {rc}）", dir.display());
+            }
         }
         unsafe { LocalFree(sd) };
     }
@@ -1166,5 +1379,73 @@ mod tests {
             .unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].ancestor_chain.len(), 2);
+    }
+
+    #[test]
+    fn longest_prefix_patterns_exclude_and_deny_first() {
+        let db = Database::open_in_memory().unwrap();
+        let parent = db
+            .add_dir_with_patterns(r"D:\Projects", "", "observe", "父目录")
+            .unwrap();
+        let child = db
+            .add_dir_with_patterns(r"D:\Projects\Secrets", "*.env;*.pem", "protect", "密钥")
+            .unwrap();
+
+        let mut settings = db.get_settings().unwrap();
+        settings.exclude_dirs = vec![r"D:\Projects\Secrets\cache".to_string()];
+        db.update_settings(&settings).unwrap();
+
+        // 同目录同时配了 allow 与 deny 规则：拒绝必须优先
+        db.upsert_rule(
+            None,
+            child.id,
+            "exe",
+            r"C:\Windows\System32\notepad.exe",
+            "",
+            "",
+            "allow",
+            "allow",
+            "允许",
+        )
+        .unwrap();
+        db.upsert_rule(
+            None,
+            child.id,
+            "exe",
+            r"C:/Windows/System32/notepad.exe",
+            "",
+            "",
+            "deny",
+            "deny",
+            "禁止",
+        )
+        .unwrap();
+
+        let snap = db.snapshot("2026-11-30").unwrap();
+        // 最长前缀 + file_patterns 匹配
+        assert_eq!(
+            snap.match_dir(r"d:\projects\secrets\prod.env").map(|d| d.id),
+            Some(child.id)
+        );
+        // 不符合 child 的 *.env;*.pem，回退命中父目录
+        assert_eq!(
+            snap.match_dir(r"d:\projects\secrets\readme.txt").map(|d| d.id),
+            Some(parent.id)
+        );
+        // 命中 exclude_dirs，直接排除
+        assert!(snap.match_dir(r"d:\projects\secrets\cache\prod.env").is_none());
+
+        let actor = ResolvedActor {
+            actor_type: ActorType::Exe,
+            exe_path: r"C:\Windows\System32\notepad.exe".to_string(),
+            exe_name: "notepad.exe".to_string(),
+            script_target: String::new(),
+            command_line: String::new(),
+            ancestor_chain: vec![],
+        };
+        assert_eq!(
+            snap.evaluate_protect(child.id, "read", &actor),
+            ProtectEval::Deny("rule_deny")
+        );
     }
 }

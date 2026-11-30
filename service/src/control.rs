@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::{AuditFilter, Database, GlobalSettings, RuntimeSnapshot};
 use crate::dispatch::format_local_date;
 use crate::driver_client::DriverBridge;
+use crate::kernel_config::KernelFileConfig;
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\filebell-control";
 
 const INVALID_HANDLE_VALUE: isize = -1;
@@ -27,9 +29,8 @@ const PIPE_WAIT: u32 = 0x0000_0000;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 
-/// 观察模式允许本机已登录用户读写配置；PROTECT 内核拦截模式收紧为仅 SYSTEM + Administrators。
-const CONTROL_SDDL_OBSERVE: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)";
-const CONTROL_SDDL_PROTECT: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
+/// 允许本机已登录用户与 SYSTEM / Administrators 连接配置控制面，保证普通权限 UI 顺畅热生效（保留首实例防抢占）。
+const CONTROL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)";
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -93,6 +94,8 @@ enum ControlRequest {
     ListDirs,
     AddDir {
         path: String,
+        #[serde(default)]
+        file_patterns: String,
         #[serde(default = "default_observe")]
         mode: String,
         #[serde(default)]
@@ -101,11 +104,14 @@ enum ControlRequest {
     UpdateDir {
         id: i64,
         path: String,
+        #[serde(default)]
+        file_patterns: String,
         mode: String,
         enabled: bool,
         #[serde(default)]
         note: String,
     },
+    ReloadKernelConfig,
     DeleteDir {
         id: i64,
     },
@@ -191,19 +197,23 @@ impl ControlResponse {
 pub fn start(
     db: Arc<Mutex<Database>>,
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    kernel_cfg: Arc<RwLock<KernelFileConfig>>,
+    kernel_cfg_path: PathBuf,
     driver: Option<Arc<DriverBridge>>,
     stop_event: isize,
 ) {
     std::thread::Builder::new()
         .name("filebell-control".to_string())
         .stack_size(256 * 1024)
-        .spawn(move || serve(db, snapshot, driver, stop_event))
+        .spawn(move || serve(db, snapshot, kernel_cfg, kernel_cfg_path, driver, stop_event))
         .ok();
 }
 
 fn serve(
     db: Arc<Mutex<Database>>,
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    kernel_cfg: Arc<RwLock<KernelFileConfig>>,
+    kernel_cfg_path: PathBuf,
     driver: Option<Arc<DriverBridge>>,
     stop_event: isize,
 ) {
@@ -214,7 +224,7 @@ fn serve(
             return;
         }
 
-        let pipe = create_control_pipe(driver.is_some());
+        let pipe = create_control_pipe();
         if pipe == INVALID_HANDLE_VALUE || pipe == 0 {
             std::thread::sleep(Duration::from_secs(3));
             continue;
@@ -237,7 +247,14 @@ fn serve(
 
             if ok != 0 && bytes_read > 0 {
                 let req_str = String::from_utf8_lossy(&read_buf[..bytes_read as usize]);
-                let resp = handle_request(&req_str, &db, &snapshot, &driver);
+                let resp = handle_request(
+                    &req_str,
+                    &db,
+                    &snapshot,
+                    &kernel_cfg,
+                    &kernel_cfg_path,
+                    &driver,
+                );
                 let resp_bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| {
                     b"{\"ok\":false,\"error\":\"serialize failed\"}".to_vec()
                 });
@@ -265,6 +282,8 @@ fn handle_request(
     raw: &str,
     db_lock: &Arc<Mutex<Database>>,
     snapshot_lock: &Arc<RwLock<RuntimeSnapshot>>,
+    kernel_cfg_lock: &Arc<RwLock<KernelFileConfig>>,
+    kernel_cfg_path: &PathBuf,
     driver: &Option<Arc<DriverBridge>>,
 ) -> ControlResponse {
     let req: ControlRequest = match serde_json::from_str(raw.trim()) {
@@ -291,6 +310,12 @@ fn handle_request(
             ControlRequest::GetOverview => match db.get_overview(&today) {
                 Ok(mut v) => {
                     v.mode = active_mode.to_string();
+                    v.driver_connected = driver.is_some();
+                    if let Some(ref bridge) = driver {
+                        if let Some(info) = bridge.query_info() {
+                            v.fast_cache_hits = info.fast_cache_hits;
+                        }
+                    }
                     ControlResponse::ok(v)
                 }
                 Err(e) => ControlResponse::err(e),
@@ -299,7 +324,12 @@ fn handle_request(
                 Ok(v) => ControlResponse::ok(v),
                 Err(e) => ControlResponse::err(e),
             },
-            ControlRequest::AddDir { path, mode, note } => match db.add_dir(&path, &mode, &note) {
+            ControlRequest::AddDir {
+                path,
+                file_patterns,
+                mode,
+                note,
+            } => match db.add_dir_with_patterns(&path, &file_patterns, &mode, &note) {
                 Ok(v) => {
                     dirty = true;
                     ControlResponse::ok(v)
@@ -309,16 +339,25 @@ fn handle_request(
             ControlRequest::UpdateDir {
                 id,
                 path,
+                file_patterns,
                 mode,
                 enabled,
                 note,
-            } => match db.update_dir(id, &path, &mode, enabled, &note) {
+            } => match db.update_dir(id, &path, &file_patterns, &mode, enabled, &note) {
                 Ok(()) => {
                     dirty = true;
                     ControlResponse::ok(serde_json::json!({ "id": id }))
                 }
                 Err(e) => ControlResponse::err(e),
             },
+            ControlRequest::ReloadKernelConfig => {
+                let fresh = KernelFileConfig::load_or_default(kernel_cfg_path);
+                if let Ok(mut g) = kernel_cfg_lock.write() {
+                    *g = fresh;
+                }
+                dirty = true;
+                ControlResponse::ok(serde_json::json!({ "reloaded": true }))
+            }
             ControlRequest::DeleteDir { id } => match db.delete_dir(id) {
                 Ok(()) => {
                     dirty = true;
@@ -415,7 +454,10 @@ fn handle_request(
     // 释放 db 锁后再执行内核端口 IPC 与刷新快照，消除持锁 IPC 阻塞风险。
     if let Some(new_snap) = new_snapshot {
         if let Some(ref bridge) = driver {
-            let _ = bridge.sync_dirs(&new_snap);
+            if let Ok(kcfg) = kernel_cfg_lock.read() {
+                let _ = bridge.sync_config(&new_snap, &kcfg);
+            }
+            let _ = bridge.flush_cache();
         }
         if let Ok(mut guard) = snapshot_lock.write() {
             *guard = new_snap;
@@ -425,17 +467,12 @@ fn handle_request(
     response
 }
 
-fn create_control_pipe(protect_active: bool) -> isize {
+fn create_control_pipe() -> isize {
     let name: Vec<u16> = std::ffi::OsStr::new(CONTROL_PIPE_NAME)
         .encode_wide()
         .chain(once(0))
         .collect();
-    let sddl_str = if protect_active {
-        CONTROL_SDDL_PROTECT
-    } else {
-        CONTROL_SDDL_OBSERVE
-    };
-    let sddl: Vec<u16> = std::ffi::OsStr::new(sddl_str)
+    let sddl: Vec<u16> = std::ffi::OsStr::new(CONTROL_SDDL)
         .encode_wide()
         .chain(once(0))
         .collect();
@@ -457,6 +494,8 @@ fn create_control_pipe(protect_active: bool) -> isize {
     } != 0;
     if converted {
         attributes.descriptor = descriptor;
+    } else {
+        return INVALID_HANDLE_VALUE;
     }
 
     let pipe = unsafe {
@@ -468,11 +507,7 @@ fn create_control_pipe(protect_active: bool) -> isize {
             MAX_PAYLOAD_BYTES as u32,
             MAX_PAYLOAD_BYTES as u32,
             0,
-            if converted {
-                (&mut attributes as *mut SecurityAttributes).cast::<c_void>()
-            } else {
-                null_mut()
-            },
+            (&mut attributes as *mut SecurityAttributes).cast::<c_void>(),
         )
     };
 

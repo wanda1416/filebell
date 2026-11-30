@@ -119,7 +119,7 @@ pub struct AlertSink {
     mapper: Mutex<PathMapper>,
     dedupe: Mutex<Dedupe>,
     log: Mutex<AlertLog>,
-    processes: Mutex<ProcessTable>,
+    processes: Arc<Mutex<ProcessTable>>,
     notifier: Arc<Notifier>,
     driver_connected: bool,
     console: bool,
@@ -128,9 +128,11 @@ pub struct AlertSink {
 }
 
 impl AlertSink {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         snapshot: Arc<RwLock<RuntimeSnapshot>>,
         db: Arc<Mutex<Database>>,
+        processes: Arc<Mutex<ProcessTable>>,
         notifier: Arc<Notifier>,
         driver_connected: bool,
         log_dir: PathBuf,
@@ -143,7 +145,7 @@ impl AlertSink {
             mapper: Mutex::new(PathMapper::new()),
             dedupe: Mutex::new(Dedupe::new()),
             log: Mutex::new(AlertLog::new(log_dir)),
-            processes: Mutex::new(ProcessTable::new()),
+            processes,
             notifier,
             driver_connected,
             console,
@@ -163,13 +165,16 @@ impl AlertSink {
             );
         }
 
-        // 1. 维护实时进程表（Kernel-Process）
+        // 1. 维护实时进程表（Kernel-Process；ImageName 为 NT 设备路径，统一转为 DOS 路径）
         if etw::is_process_start_event(record) {
             self.stats.process_events.fetch_add(1, Ordering::Relaxed);
             let pid = etw::property_u32(record, "ProcessID")
                 .unwrap_or_else(|| etw::event_process_id(record));
             let ppid = etw::property_u32(record, "ParentProcessID").unwrap_or(0);
-            let image = etw::property_unicode(record, "ImageName").unwrap_or_default();
+            let raw_image = etw::property_unicode(record, "ImageName").unwrap_or_default();
+            let image = lock(&self.mapper)
+                .to_dos_or_refresh(&raw_image)
+                .unwrap_or(raw_image);
             let cmdline = etw::property_unicode(record, "CommandLine").unwrap_or_default();
             lock(&self.processes).on_process_start(pid, ppid, image, cmdline);
             return;
@@ -251,13 +256,13 @@ impl AlertSink {
 
         let time = format_local_time();
 
-        // 写入 SQLite 主审计库
+        // 写入 SQLite 主审计库（ETW Create 不区分读写，统一记为 open）
         lock(&self.db).record_audit(
             &time,
             "observe",
             Some(matched_dir.id),
             &dos_path,
-            "read",
+            "open",
             decision,
             source,
             pid,

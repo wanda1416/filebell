@@ -51,6 +51,12 @@ struct ProcessBasicInformation {
     inherited_from_unique_process_id: usize,
 }
 
+#[repr(C)]
+struct FileTime {
+    low_date_time: u32,
+    high_date_time: u32,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
@@ -59,6 +65,13 @@ extern "system" {
         flags: u32,
         buffer: *mut u16,
         size: *mut u32,
+    ) -> i32;
+    fn GetProcessTimes(
+        process: isize,
+        creation_time: *mut FileTime,
+        exit_time: *mut FileTime,
+        kernel_time: *mut FileTime,
+        user_time: *mut FileTime,
     ) -> i32;
     fn CloseHandle(handle: isize) -> i32;
 }
@@ -109,6 +122,7 @@ struct ProcessEntry {
     image_path: String,
     command_line: String,
     parent_pid: u32,
+    create_time: u64,
     updated_at: Instant,
     from_etw: bool,
 }
@@ -141,6 +155,7 @@ impl ProcessTable {
                 image_path,
                 command_line,
                 parent_pid,
+                create_time: 0,
                 updated_at: Instant::now(),
                 from_etw: true,
             },
@@ -153,7 +168,17 @@ impl ProcessTable {
 
     /// 解析指定 PID 的真正执行者与父进程调用链。
     pub fn resolve(&mut self, pid: u32, interpreters: &[String]) -> ResolvedActor {
-        let entry = self.get_or_query(pid);
+        self.resolve_with_create_time(pid, 0, interpreters)
+    }
+
+    /// 带进程创建时间校验的解析（消除 PID 复用导致命中旧缓存的问题）。
+    pub fn resolve_with_create_time(
+        &mut self,
+        pid: u32,
+        create_time: u64,
+        interpreters: &[String],
+    ) -> ResolvedActor {
+        let entry = self.get_or_query_with_create_time(pid, create_time);
         let exe_path = if entry.image_path.is_empty() {
             format!("PID {pid}")
         } else {
@@ -176,8 +201,15 @@ impl ProcessTable {
     }
 
     fn get_or_query(&mut self, pid: u32) -> ProcessEntry {
+        self.get_or_query_with_create_time(pid, 0)
+    }
+
+    fn get_or_query_with_create_time(&mut self, pid: u32, expected_create_time: u64) -> ProcessEntry {
         if let Some(entry) = self.entries.get(&pid) {
-            if entry.from_etw || entry.updated_at.elapsed() < CACHE_TTL {
+            let ct_matches = expected_create_time == 0
+                || entry.create_time == 0
+                || entry.create_time == expected_create_time;
+            if ct_matches && (entry.from_etw || entry.updated_at.elapsed() < CACHE_TTL) {
                 return entry.clone();
             }
         }
@@ -187,6 +219,11 @@ impl ProcessTable {
             image_path: live.image_path,
             command_line: live.command_line,
             parent_pid: live.parent_pid,
+            create_time: if expected_create_time != 0 {
+                expected_create_time
+            } else {
+                live.create_time
+            },
             updated_at: Instant::now(),
             from_etw: false,
         };
@@ -238,6 +275,7 @@ struct LiveProcessInfo {
     image_path: String,
     command_line: String,
     parent_pid: u32,
+    create_time: u64,
 }
 
 fn query_live_process(pid: u32) -> LiveProcessInfo {
@@ -246,6 +284,7 @@ fn query_live_process(pid: u32) -> LiveProcessInfo {
             image_path: String::new(),
             command_line: String::new(),
             parent_pid: 0,
+            create_time: 0,
         };
     }
 
@@ -255,19 +294,34 @@ fn query_live_process(pid: u32) -> LiveProcessInfo {
             image_path: String::new(),
             command_line: String::new(),
             parent_pid: 0,
+            create_time: 0,
         };
     }
 
     let image_path = query_image_path(handle).unwrap_or_default();
     let command_line = query_command_line(handle).unwrap_or_default();
     let parent_pid = query_parent_pid(handle).unwrap_or(0);
+    let create_time = query_create_time(handle).unwrap_or(0);
     unsafe { CloseHandle(handle) };
 
     LiveProcessInfo {
         image_path,
         command_line,
         parent_pid,
+        create_time,
     }
+}
+
+fn query_create_time(handle: isize) -> Option<u64> {
+    let mut create = FileTime { low_date_time: 0, high_date_time: 0 };
+    let mut exit = FileTime { low_date_time: 0, high_date_time: 0 };
+    let mut kernel = FileTime { low_date_time: 0, high_date_time: 0 };
+    let mut user = FileTime { low_date_time: 0, high_date_time: 0 };
+    let ok = unsafe { GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    Some(((create.high_date_time as u64) << 32) | (create.low_date_time as u64))
 }
 
 fn query_image_path(handle: isize) -> Option<String> {
@@ -339,15 +393,21 @@ pub fn basename(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-/// 按 Windows 命令行风格切分参数（支持双引号包裹含空格的路径）。
+/// 按 Windows 命令行风格切分参数（支持双引号与 `\"` 转义）。
 pub fn split_windows_cmdline(cmdline: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
     let mut has_token = false;
+    let mut chars = cmdline.chars().peekable();
 
-    for ch in cmdline.chars() {
+    while let Some(ch) = chars.next() {
         match ch {
+            '\\' if chars.peek() == Some(&'"') => {
+                chars.next();
+                current.push('"');
+                has_token = true;
+            }
             '"' => {
                 in_quotes = !in_quotes;
                 has_token = true;
@@ -391,14 +451,20 @@ pub fn resolve_actor(
     }
     let args = &tokens[1..];
 
-    match exe_name.as_str() {
+    let (kind, target) = match exe_name.as_str() {
         "python.exe" | "pythonw.exe" | "py.exe" => parse_python(args),
         "pwsh.exe" | "powershell.exe" => parse_powershell(args),
         "cmd.exe" => parse_cmd(args),
         "node.exe" => parse_node(args),
         "java.exe" | "javaw.exe" => parse_java(args),
         _ => parse_generic_interpreter(args),
-    }
+    };
+    let normalized = if kind == ActorType::Script {
+        target.replace('/', "\\")
+    } else {
+        target
+    };
+    (kind, normalized)
 }
 
 fn parse_python(args: &[String]) -> (ActorType, String) {

@@ -33,8 +33,8 @@ const ERROR_PIPE_CONNECTED: u32 = 535;
 const ERROR_IO_PENDING: u32 = 997;
 const WAIT_OBJECT_0: u32 = 0;
 
-/// PROTECT 模式下仅允许 SYSTEM / Administrators 审批，防止普通进程抢占审批管道自动放行。
-const APPROVAL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
+/// 允许本机已登录用户（AU）与 SYSTEM / Administrators 连接审批管道，确保普通权限托盘可正常弹窗审批（保留首实例防抢占）。
+const APPROVAL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)";
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -316,6 +316,8 @@ fn create_approval_pipe() -> isize {
     } != 0;
     if converted {
         attributes.descriptor = descriptor;
+    } else {
+        return INVALID_HANDLE_VALUE;
     }
 
     let pipe = unsafe {
@@ -327,11 +329,7 @@ fn create_approval_pipe() -> isize {
             16 * 1024,
             16 * 1024,
             0,
-            if converted {
-                (&mut attributes as *mut SecurityAttributes).cast::<c_void>()
-            } else {
-                null_mut()
-            },
+            (&mut attributes as *mut SecurityAttributes).cast::<c_void>(),
         )
     };
 
@@ -365,7 +363,11 @@ fn wait_connect(pipe: isize, event: isize, stop_event: isize) -> bool {
 
     loop {
         if is_stopped(stop_event) {
-            unsafe { CancelIoEx(pipe, ov_ptr) };
+            unsafe {
+                CancelIoEx(pipe, ov_ptr);
+                let mut dummy = 0u32;
+                let _ = GetOverlappedResult(pipe, ov_ptr, &mut dummy, 1);
+            }
             return false;
         }
         let w = unsafe { WaitForSingleObject(event, 400) };
@@ -395,7 +397,11 @@ fn write_overlapped(pipe: isize, data: &[u8], event: isize, timeout_ms: u32) -> 
         return false;
     }
     if unsafe { WaitForSingleObject(event, timeout_ms) } != WAIT_OBJECT_0 {
-        unsafe { CancelIoEx(pipe, ov_ptr) };
+        unsafe {
+            CancelIoEx(pipe, ov_ptr);
+            let mut dummy = 0u32;
+            let _ = GetOverlappedResult(pipe, ov_ptr, &mut dummy, 1);
+        }
         return false;
     }
     unsafe { GetOverlappedResult(pipe, ov_ptr, &mut written, 0) != 0 }
@@ -420,7 +426,11 @@ fn read_overlapped(pipe: isize, buf: &mut [u8], event: isize, timeout_ms: u32) -
         return None;
     }
     if unsafe { WaitForSingleObject(event, timeout_ms) } != WAIT_OBJECT_0 {
-        unsafe { CancelIoEx(pipe, ov_ptr) };
+        unsafe {
+            CancelIoEx(pipe, ov_ptr);
+            let mut dummy = 0u32;
+            let _ = GetOverlappedResult(pipe, ov_ptr, &mut dummy, 1);
+        }
         return None;
     }
     if unsafe { GetOverlappedResult(pipe, ov_ptr, &mut read, 0) } != 0 {

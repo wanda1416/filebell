@@ -14,6 +14,7 @@ mod db;
 mod dispatch;
 mod driver_client;
 mod etw;
+mod kernel_config;
 mod log;
 mod notify;
 mod paths;
@@ -272,13 +273,20 @@ impl Runtime {
 
         let db_arc = Arc::new(Mutex::new(database));
         let snapshot_arc = Arc::new(RwLock::new(initial_snapshot));
+        let processes_arc = Arc::new(Mutex::new(actor::ProcessTable::new()));
+        let kcfg_path = kernel_config::default_kernel_config_path(&data_dir);
+        let kcfg_arc = Arc::new(RwLock::new(
+            kernel_config::KernelFileConfig::load_or_default(&kcfg_path),
+        ));
 
         let stop_event = STOP_EVENT.load(Ordering::SeqCst);
         let notifier = notify::Notifier::start(stop_event);
         let approval = approval::ApprovalBroker::start(stop_event);
         let driver = match driver_client::DriverBridge::try_connect(
             Arc::clone(&snapshot_arc),
+            Arc::clone(&kcfg_arc),
             Arc::clone(&db_arc),
+            Arc::clone(&processes_arc),
             Arc::clone(&notifier),
             Arc::clone(&approval),
         ) {
@@ -306,9 +314,19 @@ impl Runtime {
                 None
             }
         };
+        kernel_config::start_watcher(
+            kcfg_path.clone(),
+            Arc::clone(&kcfg_arc),
+            Arc::clone(&db_arc),
+            Arc::clone(&snapshot_arc),
+            driver.clone(),
+            stop_event,
+        );
         control::start(
             Arc::clone(&db_arc),
             Arc::clone(&snapshot_arc),
+            Arc::clone(&kcfg_arc),
+            kcfg_path,
             driver.clone(),
             stop_event,
         );
@@ -317,6 +335,7 @@ impl Runtime {
         let sink = Arc::new(AlertSink::new(
             snapshot_arc,
             db_arc,
+            processes_arc,
             notifier,
             driver_connected,
             log_dir,
@@ -346,6 +365,9 @@ impl Runtime {
 
         if let Some(handle) = self.consumer.take() {
             let _ = handle.join();
+        }
+        if let Some(ref bridge) = self.driver {
+            bridge.shutdown();
         }
 
         println!("Filebell 观察统计：{}", self.sink.stats.summary());
@@ -446,7 +468,7 @@ fn run_console(verbose: bool) {
 }
 
 fn run_service() {
-    let name = wide("FileBell");
+    let name = wide("FileBellService");
     let table = [
         ServiceTableEntryW {
             service_name: name.as_ptr(),
