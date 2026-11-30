@@ -14,12 +14,56 @@ slint::include_modules!();
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::iter::once;
+use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
 
 use slint::{ModelRc, SharedString, VecModel};
+use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+};
 
 use control::{ActorRule, AuditEvent, GlobalSettings, ProtectedDir};
 
+const WINDOW_MUTEX_NAME: &str = "Local\\FileBellWindowSingleInstance";
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(
+        attributes: *mut std::ffi::c_void,
+        initial_owner: i32,
+        name: *const u16,
+    ) -> isize;
+    fn GetLastError() -> u32;
+}
+
+/// 进程级单实例锁：防止快点托盘图标时在首窗未建好前并发拉起多个主窗口。
+fn acquire_window_single_instance() -> bool {
+    let name: Vec<u16> = std::ffi::OsStr::new(WINDOW_MUTEX_NAME)
+        .encode_wide()
+        .chain(once(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    if handle == 0 {
+        return true;
+    }
+    if (unsafe { GetLastError() }) == ERROR_ALREADY_EXISTS {
+        let title: Vec<u16> = std::ffi::OsStr::new("Filebell · 文件门铃")
+            .encode_wide()
+            .chain(once(0))
+            .collect();
+        if let Ok(existing) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
+            unsafe {
+                let _ = ShowWindow(existing, SW_RESTORE);
+                let _ = SetForegroundWindow(existing);
+            }
+        }
+        return false;
+    }
+    true
+}
 #[derive(Default)]
 struct AppState {
     dirs: Vec<ProtectedDir>,
@@ -35,6 +79,9 @@ struct AppState {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    if !acquire_window_single_instance() {
+        return Ok(());
+    }
     // 默认使用轻量软件渲染器：兼容无 3D 加速的虚拟机，且比 OpenGL/GPU 上下文内存占用更低。
     if std::env::var_os("SLINT_BACKEND").is_none() {
         std::env::set_var("SLINT_BACKEND", "winit-software");

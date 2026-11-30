@@ -8,12 +8,14 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod approval;
 mod pipe;
 mod shared;
 
 use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -211,7 +213,9 @@ pub(crate) fn open_log_dir(hwnd: HWND) {
     }
 }
 
-/// 打开主窗口：已有窗口就激活，没有就启动独立的 Slint 进程。
+static LAST_LAUNCH_MS: AtomicU64 = AtomicU64::new(0);
+
+/// 打开主窗口：已有窗口就激活，没有就启动独立的 Slint 进程（带防抖避免快点多开）。
 fn launch_window() {
     let title = wide("Filebell · 文件门铃");
     let existing = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) };
@@ -224,6 +228,16 @@ fn launch_window() {
         return;
     }
 
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_LAUNCH_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 1200 {
+        return;
+    }
+    LAST_LAUNCH_MS.store(now_ms, Ordering::Relaxed);
+
     let Ok(current) = std::env::current_exe() else {
         message_box("无法定位 Filebell 托盘程序路径。");
         return;
@@ -235,6 +249,7 @@ fn launch_window() {
 
     let exe = dir.join("filebell-window.exe");
     if let Err(error) = std::process::Command::new(&exe).spawn() {
+        LAST_LAUNCH_MS.store(0, Ordering::Relaxed);
         message_box(&format!(
             "无法打开主窗口：{error}\r\n\r\n请确认 filebell-window.exe 与托盘程序在同一目录：\r\n{}",
             exe.display()
@@ -401,8 +416,14 @@ fn run() -> windows::core::Result<()> {
 
     add_tray_icon(hwnd, icon);
     pipe::spawn(hwnd.0 as isize);
+    approval::spawn();
     // 一步启动：若后台服务未运行，自动触发一次 UAC 无黑框拉起。
     let _ = shared::ensure_service_running();
+    // 除非显式传入 --minimized（供开机自启最小化到托盘使用），默认打开主窗口。
+    let start_minimized = std::env::args().any(|a| a.eq_ignore_ascii_case("--minimized"));
+    if !start_minimized {
+        launch_window();
+    }
     let mut message: MSG = unsafe { std::mem::zeroed() };
     loop {
         let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
@@ -419,7 +440,12 @@ fn run() -> windows::core::Result<()> {
 }
 
 fn main() {
+    let start_minimized = std::env::args().any(|a| a.eq_ignore_ascii_case("--minimized"));
     if !acquire_single_instance() {
+        // 托盘已在运行：再次双击 filebell.exe 时直接唤起主窗口（除非 --minimized）。
+        if !start_minimized {
+            launch_window();
+        }
         return;
     }
     if let Err(error) = run() {
