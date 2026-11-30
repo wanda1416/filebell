@@ -365,7 +365,7 @@ unsafe extern "system" fn event_callback(record: *mut etw::EventRecord) {
 }
 
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
-    let name = wide("FileBell");
+    let name = wide("FileBellService");
     let handle = RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_handler), null_mut());
     STATUS_HANDLE.store(handle, Ordering::SeqCst);
 
