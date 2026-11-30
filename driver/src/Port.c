@@ -279,8 +279,8 @@ FILEBELL_DECISION FileBellPortAskUserMode(_In_ HANDLE ProcessId,
     CopyUnicodeToFixedBuffer(req->FilePath, FILEBELL_MAX_FILE_PATH_CHARS, FullNtPath);
 
     RtlZeroMemory(&reply, sizeof(reply));
-    /* 15 秒超时（相对时间，负值表示 100ns 单位） */
-    timeout.QuadPart = -15LL * 10 * 1000 * 1000;
+    /* 35 秒超时（相对时间，负值表示 100ns 单位），为用户态 28 秒审批弹窗留出余量 */
+    timeout.QuadPart = -35LL * 10 * 1000 * 1000;
 
     status = FltSendMessage(gFileBellFilterHandle,
                             &clientPort,
