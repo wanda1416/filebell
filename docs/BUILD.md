@@ -39,7 +39,7 @@ Test-Path 'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Micro
 
 ```text
 service\target\release\filebell-service.exe
-ui\target\release\filebell-ui.exe        # 托盘，常驻
+ui\target\release\filebell.exe           # 托盘，常驻
 ui\target\release\filebell-window.exe    # Slint 主窗口，由托盘按需启动
 ```
 
@@ -64,7 +64,7 @@ cargo test --manifest-path ui\Cargo.toml
 .\service\target\release\filebell-service.exe --console
 
 # 另一个普通 PowerShell：托盘提示
-.\ui\target\release\filebell-ui.exe
+.\dist\filebell.exe
 
 # 造文件并触发
 New-Item -ItemType Directory -Force C:\FileBellTest | Out-Null

@@ -16,7 +16,7 @@ Filebell 是 Windows 11 x64 的本地文件访问提示工具。它不查毒、�
 | 模式 | 机制 | 是否拦截 | 状态 |
 |---|---|---|---|
 | **观察模式（OBSERVE）** | 用户态 ETW 实时读取文件 Create 事件，命中后写审计库 + 托盘气泡 | **否，仅提示** | 已实现，默认模式 |
-| 审批模式（PROTECT） | Minifilter 驱动挂起请求，用户决定后放行 | 是 | M2 端口/协议 v2/读写删判定已实现，审批弹窗未完成，默认不加载 |
+| 审批模式（PROTECT） | Minifilter 驱动挂起请求，用户决定后放行 | 是 | 实验预览：驱动 v3 与原生 Win32 审批弹窗已实现，默认不加载、不随安装包分发 |
 
 观察模式不加载驱动、不注入、不改任何进程，事件到达时访问已经发生，因此**不可能卡住应用**，也不存在「驱动异常导致全面拒绝」的风险。
 
@@ -26,8 +26,8 @@ Filebell 是 Windows 11 x64 的本地文件访问提示工具。它不查毒、�
 |---|---|---|
 | OBSERVE（v0.1.0） | ETW 文件 + 进程链采集、真正执行者（Python/脚本）识别、SQLite 策略审计、控制管道热生效、四页 Slint UI | 已完成，单元测试与 release 构建通过 |
 | PROTECT-M1 | 硬编码保护 `C:\FileBellTest`，命中返回 `STATUS_ACCESS_DENIED` | 已编译出未签名的 `FileBell.sys`（观察模式不加载） |
-| PROTECT-M2 | `\FileBellPort` 通信端口、协议 v2、动态目录同步、读写删判定 | 驱动与 service 已实现；`--approve` 审批弹窗未完成 |
-| PROTECT-M3 | `IRP_MJ_SET_INFORMATION` 防删除/重命名、忽略名单 | 未完成（SQLite 规则与审计已在 0.1.0 前置落地） |
+| PROTECT-M2 | `\FileBellPort` 通信端口、协议 v2/v3、动态目录同步、原生 Win32 倒计时审批弹窗 | 已实现（默认不加载、不随发行包分发，需本地测试签名） |
+| PROTECT-M3 | 协议 v3（OS 原语化、通配符过滤、排除目录、Fast-Path 缓存、`FileEndOfFileInformation` 截断拦截） | 已实现（非杀软边界：不做反恶意绕过，专注文件内容读写删与改名） |
 
 ## 安装（发行版）
 
@@ -54,11 +54,11 @@ cargo build --release --manifest-path ui\Cargo.toml
 .\dist\filebell.exe
 
 # 或分开运行
-.\ui\target\release\filebell.exe             # 托盘（主入口）
-.\service\target\release\filebell-service.exe --console   # 服务（管理员）
+.\dist\filebell.exe                          # 托盘（主入口）
+.\dist\filebell-service.exe --console        # 服务（管理员）
 ```
 
-首次启动会自动生成 `%ProgramData%\Filebell\config.ini`，默认保护 `C:\FileBellTest`。造一个文件验证：
+首次启动会自动初始化 `%ProgramData%\Filebell\filebell.db`（若存在旧 `config.ini` 则自动迁移），默认保护 `C:\FileBellTest`（支持按目录配置通配符如 `*.env;*.pem` 只关注特定文件，以及全局排除目录与 `%ProgramData%\Filebell\kernel-config.json` 热加载）。造一个文件验证：
 
 ```powershell
 New-Item -ItemType Directory -Force C:\FileBellTest | Out-Null
@@ -77,11 +77,11 @@ Get-Content C:\FileBellTest\secret.txt
 
 版本变更见 [CHANGELOG.md](CHANGELOG.md)，全部文档见 [docs/](docs/README.md)。
 
-也可以用 Windows 服务方式安装后常驻（管理员）：
+也可以用 Windows 服务方式安装后常驻（管理员，注意服务名用 `FileBellService`，与内核驱动名 `FileBell` 区分）：
 
 ```powershell
-sc.exe create FileBell binPath= "C:\path\to\filebell-service.exe" start= auto
-sc.exe start FileBell
+sc.exe create FileBellService binPath= "C:\path\to\filebell-service.exe" start= auto
+sc.exe start FileBellService
 ```
 
 配置项、权限与限制见 [docs/OBSERVE.md](docs/OBSERVE.md)。v0.1.0 起配置与审计存于 `%ProgramData%\Filebell\filebell.db`（SQLite），旧 `config.ini` 会自动迁移。
@@ -145,4 +145,4 @@ cargo build --release --manifest-path ui\Cargo.toml
 
 ## 许可
 
-私有项目，未授权分发。
+基于 [MIT License](LICENSE) 开源。

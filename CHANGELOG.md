@@ -68,7 +68,7 @@
 
 ### 已知问题与限制
 
-- 见 [docs/REVIEW.md](docs/REVIEW.md)：P0 安全项已全部清零，剩余 P1/P2（`IRP_MJ_WRITE`、重命名目标路径解析 fail-open、ETW 异步写队列、UI 控制面超时等）列为后续迭代项。
+- 见 [docs/REVIEW.md](docs/REVIEW.md)：v0.1.0 发布前阻断项与驱动 v3 底座改造已落地，实机内核验证按 [scripts/deploy-vm.ps1](scripts/deploy-vm.ps1) 在测试签名 VM 执行。
 - 观察模式只能事后提示，无法撤销已发生的访问。
 - 高 I/O 负载下 ETW 缓冲可能溢出，丢失数量在停止时打印。
 - Create 事件不带 `DesiredAccess`，无法区分「打开目录/枚举」与「真正读取内容」。

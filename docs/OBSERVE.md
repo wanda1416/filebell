@@ -60,20 +60,20 @@ filebell-ui.exe
 # 指定配置文件
 .\service\target\release\filebell-service.exe --console --config D:\filebell\config.ini
 
-# 托盘（普通权限，可与服务同时运行）
-.\ui\target\release\filebell-ui.exe
+# 或 托盘（普通权限，可与服务同时运行）
+.\dist\filebell.exe
 ```
 
 托盘常驻时只有一个纯原生 Win32 进程；主窗口是 `filebell-window.exe`（Slint），
 由托盘右键「打开主窗口」按需启动，关闭窗口即退出进程，界面框架占用随之释放。
 
-以 Windows 服务常驻：
+以 Windows 服务常驻（服务名为 `FileBellService`，与驱动名 `FileBell` 区分）：
 
 ```powershell
-sc.exe create FileBell binPath= "C:\path\to\filebell-service.exe" start= auto
-sc.exe start FileBell
-sc.exe stop FileBell
-sc.exe delete FileBell
+sc.exe create FileBellService binPath= "C:\path\to\filebell-service.exe" start= auto
+sc.exe start FileBellService
+sc.exe stop FileBellService
+sc.exe delete FileBellService
 ```
 
 服务以 LocalSystem 运行，满足 ETW 权限要求。

@@ -7,7 +7,7 @@
 | 模式 | 实现位置 | 拦截 | 适用 |
 |---|---|---|---|
 | OBSERVE（默认，已实现） | `service/` ETW + `ui/` 托盘 | 否 | 只想被提醒、不能接受任何拦截风险 |
-| PROTECT（M2 端口已实现，审批弹窗未完成） | `driver/` Minifilter + `service/` 端口 + `ui/` 审批窗口 | 是 | 需要真正阻止访问 |
+| PROTECT（实验预览，默认不加载） | `driver/` Minifilter v3 + `service/` 端口 + `ui/` 原生审批弹窗 | 是 | 需要真正阻止未授权读写删改 |
 
 两种模式共用目录边界匹配语义。OBSERVE 不加载 `driver/`，`protocol/` 的结构只在 PROTECT 使用。
 
@@ -86,7 +86,7 @@ M1 不弹窗、不挂起、不落日志。目录本身不拦截，避免 Explore
 
 M1 只比较卷内相对路径，所以所有卷上的 `\FileBellTest` 都会被保护；M3 引入卷标识后改为按「卷 + 相对路径」生效。
 
-M2 现状（代码已实现、默认不加载）：`\FileBellPort` 通信端口（`MaxConnections=1`）+ 协议 v2 + 服务下发 `SYNC_DIRS` 动态目录表 + `Read/Write/Delete` 判定；未命中允许规则时 `default_deny` 直接拒绝。尚未完成的是 `--approve` 审批弹窗（当前无法人工放行，只能靠预置规则）。
+M3 / 协议 v3 现状（代码已实现、默认不加载）：`\FileBellPort` 通信端口（`MaxConnections=1`，按连接独立 `EX_RUNDOWN_REF`）+ 协议 v3（变长规则表、通配符过滤、`EXCLUDE` 排除目录、Fast-Path 短期缓存、`FileEndOfFileInformation` 截断拦截、`(Pid, CreateTime)` 唯一进程键）+ 服务侧 4 线程并发决策池与原生 Win32 置顶倒计时审批弹窗。非杀软定位，不做反恶意绕过。
 
 ## 失败策略
 
