@@ -1,0 +1,12 @@
+[package]
+name = "filebell-kernel-setup"
+version = "0.2.0"
+edition = "2021"
+description = "Filebell 独立内核驱动本机自签名安装与卸载工具（不含任何厂商默认证书）"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
