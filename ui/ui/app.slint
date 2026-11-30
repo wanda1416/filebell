@@ -221,9 +221,13 @@ export component AppWindow inherits Window {
     callback open-logs-folder();
     callback save-settings();
 
+    HorizontalLayout {
+        spacing: 0px;
+
         // 左侧导航栏
         Rectangle {
             width: 190px;
+            horizontal-stretch: 0;
             background: #ffffff;
             VerticalLayout {
                 padding: 18px;
@@ -394,6 +398,7 @@ export component AppWindow inherits Window {
                         // 左栏：目录只读卡片列表
                         Rectangle {
                             width: 280px;
+                            horizontal-stretch: 0;
                             background: transparent;
 
                             ListView {
@@ -452,6 +457,7 @@ export component AppWindow inherits Window {
                                                     color: #6b7280;
                                                     vertical-alignment: center;
                                                     horizontal-stretch: 1;
+                                                    overflow: elide;
                                                 }
                                                 Button {
                                                     text: "编辑";
@@ -466,6 +472,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                        }
 
                         // 右栏：选中目录详情面板
                         Rectangle {
