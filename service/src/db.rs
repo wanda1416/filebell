@@ -1062,10 +1062,14 @@ fn normalize_policy(p: &str) -> &'static str {
 }
 
 fn csv_field(value: &str) -> String {
-    if value.contains([',', '"', '\r', '\n']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    let safe = match value.as_bytes().first().copied() {
+        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r') => format!("'{value}"),
+        _ => value.to_string(),
+    };
+    if safe.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
-        value.to_string()
+        safe
     }
 }
 
