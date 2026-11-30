@@ -202,13 +202,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          # upload-artifact 会保留产物相对 dist 的目录层级（安装包在 release/ 下），统一按文件名查找。
           for name in "Filebell-Setup-${RELEASE_TAG}-x64.exe" "Filebell-v${RELEASE_TAG}-win64.zip"; do
-            [ -s "incoming/$name" ] || { echo "缺少产物：$name" >&2; exit 1; }
-            cp "incoming/$name" dist/
+            path=$(find incoming -type f -name "$name" | head -n1)
+            [ -n "$path" ] || { echo "缺少产物：$name" >&2; exit 1; }
+            cp "$path" dist/
           done
+          checksums=$(find incoming -type f -name SHA256SUMS.txt | head -n1)
+          [ -n "$checksums" ] || { echo "缺少 SHA256SUMS.txt" >&2; exit 1; }
           # 统一成 LF，避免历史产物携带 CRLF 时校验和匹配失败。
-          tr -d '\r' < incoming/SHA256SUMS.txt > dist/SHA256SUMS.txt
-          cp incoming/notes.md notes.md
+          tr -d '\r' < "$checksums" > dist/SHA256SUMS.txt
+          notes=$(find incoming -type f -name notes.md | head -n1)
+          [ -n "$notes" ] || { echo "缺少 notes.md" >&2; exit 1; }
+          cp "$notes" notes.md
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
       - name: Publish GitHub Release
