@@ -68,6 +68,11 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /F /TN ""{#TaskName}"""; Fl
 Filename: "{sys}\sc.exe"; Parameters: "stop {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopFilebellService"
 Filename: "{sys}\sc.exe"; Parameters: "delete {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteFilebellService"
 
+; 若安装过内核驱动，卸载时一并停止并删除，避免驱动继续开机加载却没有用户态服务
+Filename: "{sys}\fltmc.exe"; Parameters: "unload FileBell"; Flags: runhidden waituntilterminated; RunOnceId: "UnloadKernelDriver"
+Filename: "{sys}\sc.exe"; Parameters: "delete FileBell"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteKernelDriver"
+Filename: "{sys}\cmd.exe"; Parameters: "/C del /F /Q ""{sys}\drivers\FileBell.sys"" 2>nul"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteKernelDriverFile"
+
 [Code]
 procedure StopExistingFilebell();
 var
