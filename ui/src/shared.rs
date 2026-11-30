@@ -232,6 +232,7 @@ mode = observe
 C:\\FileBellTest
 
 [ignore_process]
+filebell.exe
 filebell-service.exe
 filebell-ui.exe
 "

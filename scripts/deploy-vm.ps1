@@ -19,7 +19,7 @@ $scp = 'C:\Program Files\Git\usr\bin\scp.exe'
 
 $sys = Join-Path $root 'dist\driver-test\FileBell.sys'
 $svc = Join-Path $root 'dist\filebell-service.exe'
-$ui  = Join-Path $root 'dist\filebell-ui.exe'
+$ui  = Join-Path $root 'dist\filebell.exe'
 $win = Join-Path $root 'dist\filebell-window.exe'
 
 if ($CheckLogs) {
@@ -44,7 +44,8 @@ Copy-Item (Join-Path $stage 'FileBell.sys') (Join-Path $env:SystemRoot 'System32
 $appDir = Join-Path $env:ProgramFiles 'filebell'
 New-Item -ItemType Directory -Force $appDir | Out-Null
 Copy-Item (Join-Path $stage 'filebell-service.exe') $appDir -Force
-Copy-Item (Join-Path $stage 'filebell-ui.exe') $appDir -Force
+Copy-Item (Join-Path $stage 'filebell.exe') $appDir -Force
+Remove-Item (Join-Path $appDir 'filebell-ui.exe') -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $stage 'filebell-window.exe') $appDir -Force
 fltmc load FileBell
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

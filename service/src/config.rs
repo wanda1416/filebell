@@ -21,6 +21,7 @@ C:\\FileBellTest
 
 ; 不提示的进程（按镜像文件名匹配，不区分大小写）。
 [ignore_process]
+filebell.exe
 filebell-service.exe
 filebell-ui.exe
 ";

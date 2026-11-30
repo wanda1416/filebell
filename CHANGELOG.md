@@ -15,6 +15,8 @@
 
 ### 修复
 
+- `ui/ui/app.slint`：补齐遗漏的顶层 `HorizontalLayout` 与目录列表容器闭合括号，修复左侧导航栏与目录列表被叠压隐藏、右侧详情面板裁切的布局错乱，并为目录统计文本补齐 `overflow: elide`。
+- `ui/Cargo.toml` + `scripts/{build,deploy-vm}.ps1`：托盘主入口二进制由 `filebell-ui.exe` 改名为 `filebell.exe`，并同步加入默认忽略进程名单。
 - `service/src/paths.rs`：设备前缀按字节切片改为 `get(..)`，非 ASCII/UNC 路径切在多字节字符中间不再 panic。
 - `service/src/db.rs`：`protected_dirs` 的 `created_at/updated_at` 改用 SQLite 本地时间（原为硬编码日期），`update_dir` 同步刷新 `updated_at`。
 - `service/src/db.rs`：`exe` 规则只按规范化完整路径匹配，移除「同 basename 即命中」的授权绕过面。

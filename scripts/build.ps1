@@ -31,11 +31,12 @@ $distDir = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $distDir | Out-Null
 
 Copy-Item (Join-Path $root "service\target\$outDir\filebell-service.exe") $distDir -Force
-Copy-Item (Join-Path $root "ui\target\$outDir\filebell-ui.exe") $distDir -Force
+Copy-Item (Join-Path $root "ui\target\$outDir\filebell.exe") $distDir -Force
 Copy-Item (Join-Path $root "ui\target\$outDir\filebell-window.exe") $distDir -Force
+Remove-Item (Join-Path $distDir 'filebell-ui.exe') -Force -ErrorAction SilentlyContinue
 
 Write-Host ""
 Write-Host "汇总完成：$distDir" -ForegroundColor Green
-Write-Host "  - filebell-ui.exe        # 一步启动入口（双击即可自动拉起后台服务并常驻托盘）" -ForegroundColor Green
+Write-Host "  - filebell.exe           # 一步启动入口（双击即可自动拉起后台服务并常驻托盘）" -ForegroundColor Green
 Write-Host "  - filebell-service.exe   # 后台服务（由托盘自动无黑框提权拉起，或注册为 Windows 服务）" -ForegroundColor Green
 Write-Host "  - filebell-window.exe    # Slint 主窗口（按需启动，关窗即释放内存）" -ForegroundColor Green

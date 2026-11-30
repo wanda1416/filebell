@@ -3,6 +3,15 @@ name = "filebell-ui"
 version = "0.2.0"
 edition = "2021"
 description = "Filebell 托盘（原生 Win32）与前台窗口（Slint）"
+autobins = false
+
+[[bin]]
+name = "filebell"
+path = "src/main.rs"
+
+[[bin]]
+name = "filebell-window"
+path = "src/bin/filebell-window.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -34,10 +34,10 @@ cargo build --release --manifest-path ui\Cargo.toml
 
 # 一步启动（脚本会把三个 exe 汇总到 dist\，托盘自动拉起服务）
 .\scripts\build.ps1
-.\dist\filebell-ui.exe
+.\dist\filebell.exe
 
 # 或分开运行
-.\ui\target\release\filebell-ui.exe          # 托盘（普通权限）
+.\ui\target\release\filebell.exe             # 托盘（主入口）
 .\service\target\release\filebell-service.exe --console   # 服务（管理员）
 ```
 
@@ -54,7 +54,7 @@ Get-Content C:\FileBellTest\secret.txt
 
 托盘图标常驻（资源管理器重启后会自动重新添加），右键菜单：**打开主窗口 / 使用提示 / 打开日志目录 / 关于 / 退出**；启动时也会弹一次「仅提示，不拦截」的说明气泡。
 
-托盘与主窗口是两个进程：`filebell-ui.exe` 是纯原生 Win32 托盘，常驻时内存很低；点「打开主窗口」才启动 `filebell-window.exe`（Slint 界面），关闭窗口即退出该进程，界面框架占用的内存随之释放，托盘继续常驻。
+托盘与主窗口是两个进程：`filebell.exe` 是纯原生 Win32 托盘主入口，常驻时内存很低；点「打开主窗口」才启动 `filebell-window.exe`（Slint 界面），关闭窗口即退出该进程，界面框架占用的内存随之释放，托盘继续常驻。
 
 主窗口四页：**受保护目录**（目录卡片列表 + 详情，添加/编辑走独立弹层，路径用系统文件夹选择器）、**行为审计**（多维筛选、时间明细/按执行者聚合双视图、调用链详情、导出 CSV）、**概览**（服务与驱动状态、今日命中统计）、**全局设置**（解释器名单、忽略进程、日志保留策略）。目录与规则变更经控制管道交给后台服务校验并**热生效**，无需重启。
 

@@ -107,6 +107,7 @@ impl Default for GlobalSettings {
         Self {
             interpreters: DEFAULT_INTERPRETERS.iter().map(|s| s.to_string()).collect(),
             ignore_processes: vec![
+                "filebell.exe".to_string(),
                 "filebell-service.exe".to_string(),
                 "filebell-ui.exe".to_string(),
                 "filebell-window.exe".to_string(),
