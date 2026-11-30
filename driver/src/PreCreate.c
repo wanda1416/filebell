@@ -216,6 +216,52 @@ FLT_PREOP_CALLBACK_STATUS FileBellPreSetInfo(_Inout_ PFLT_CALLBACK_DATA Data,
     }
 
     policy = FileBellPolicyLookup(nameInfo, 0);
+    if (policy == FILEBELL_POLICY_ALLOW &&
+        (infoClass == FileRenameInformation || infoClass == FileRenameInformationEx)) {
+        /* 重命名目标路径防绕过：禁止把外部文件改名迁入受保护目录或覆盖受保护文件 */
+        ULONG infoLen = Data->Iopb->Parameters.SetFileInformation.Length;
+        PFILE_RENAME_INFORMATION renameInfo =
+            (PFILE_RENAME_INFORMATION)Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
+        if (renameInfo != NULL &&
+            infoLen >= (ULONG)FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) &&
+            renameInfo->FileNameLength > 0 &&
+            renameInfo->FileNameLength <= infoLen - (ULONG)FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName)) {
+            PFLT_FILE_NAME_INFORMATION destInfo = NULL;
+            NTSTATUS destStatus = FltGetDestinationFileNameInformation(
+                FltObjects->Instance,
+                FltObjects->FileObject,
+                renameInfo->RootDirectory,
+                renameInfo->FileName,
+                renameInfo->FileNameLength,
+                FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
+                &destInfo);
+            if (!NT_SUCCESS(destStatus)) {
+                destStatus = FltGetDestinationFileNameInformation(
+                    FltObjects->Instance,
+                    FltObjects->FileObject,
+                    renameInfo->RootDirectory,
+                    renameInfo->FileName,
+                    renameInfo->FileNameLength,
+                    FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT,
+                    &destInfo);
+            }
+            if (NT_SUCCESS(destStatus) && destInfo != NULL) {
+                if (NT_SUCCESS(FltParseFileNameInformation(destInfo))) {
+                    FILEBELL_POLICY destPolicy = FileBellPolicyLookup(destInfo, 0);
+                    if (destPolicy != FILEBELL_POLICY_ALLOW) {
+                        FltReleaseFileNameInformation(nameInfo);
+                        nameInfo = destInfo;
+                        destInfo = NULL;
+                        policy = destPolicy;
+                    }
+                }
+                if (destInfo != NULL) {
+                    FltReleaseFileNameInformation(destInfo);
+                }
+            }
+        }
+    }
+
     if (policy == FILEBELL_POLICY_ALLOW) {
         FltReleaseFileNameInformation(nameInfo);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
