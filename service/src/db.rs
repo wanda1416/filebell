@@ -180,15 +180,23 @@ impl RuntimeSnapshot {
             .iter()
             .any(|f| f.eq_ignore_ascii_case(file_name))
     }
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectEval {
+    Allow(&'static str),
+    Deny(&'static str),
+    Ask(&'static str),
+}
+
+impl RuntimeSnapshot {
     /// PROTECT 内核模式评估：按读 / 写删分别匹配主体规则。
-    /// 返回 `(allow_bool, decision_str, source_str)`。
     pub fn evaluate_protect(
         &self,
         dir_id: i64,
         action: &str,
         actor: &ResolvedActor,
-    ) -> (bool, &'static str, &'static str) {
+    ) -> ProtectEval {
         let exe_lower = actor.exe_name.to_lowercase();
         let path_lower = actor.exe_path.to_lowercase();
         let script_lower = actor.script_target.to_lowercase();
@@ -206,24 +214,26 @@ impl RuntimeSnapshot {
             };
 
             if matched {
-                if actor.actor_type == ActorType::Inline && self.settings.block_inline_always {
-                    return (false, "denied", "inline_guard");
-                }
                 let policy = if action == "read" {
                     rule.read_policy.as_str()
                 } else {
                     rule.write_policy.as_str()
                 };
+                if policy == "deny" {
+                    return ProtectEval::Deny("rule_deny");
+                }
+                if actor.actor_type == ActorType::Inline && self.settings.block_inline_always {
+                    return ProtectEval::Ask("inline_ask");
+                }
                 return match policy {
-                    "allow" => (true, "allowed", "rule_allow"),
-                    "deny" => (false, "denied", "rule_deny"),
-                    _ => (false, "denied", "rule_ask_unattended"),
+                    "allow" => ProtectEval::Allow("rule_allow"),
+                    _ => ProtectEval::Ask("rule_ask"),
                 };
             }
         }
 
-        // 未命中任何允许规则：fail-closed 拒绝（M2.5 接入审批弹窗后此处挂起弹审批窗）
-        (false, "denied", "default_deny")
+        // 未命中任何规则：走实时审批弹窗（无托盘连接时由调用方按 fail-closed 拒绝）
+        ProtectEval::Ask("default_ask")
     }
 
     /// 评估某目录对该执行者的策略；返回 `(decision, source, should_notify_tray)`。

@@ -7,6 +7,7 @@
 //! - 通过 `\\.\pipe\filebell-alerts` 向常驻原生 Win32 托盘推送气泡提示。
 
 mod actor;
+mod approval;
 mod config;
 mod control;
 mod db;
@@ -274,10 +275,12 @@ impl Runtime {
 
         let stop_event = STOP_EVENT.load(Ordering::SeqCst);
         let notifier = notify::Notifier::start(stop_event);
+        let approval = approval::ApprovalBroker::start(stop_event);
         let driver = match driver_client::DriverBridge::try_connect(
             Arc::clone(&snapshot_arc),
             Arc::clone(&db_arc),
             Arc::clone(&notifier),
+            Arc::clone(&approval),
         ) {
             Ok(bridge) => {
                 if console {

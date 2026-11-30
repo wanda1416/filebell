@@ -5,15 +5,18 @@
 //! - 若驱动已加载，自动将 SQLite 中的受保护目录转换为 NT 设备路径下发内核，
 //!   并在工作线程中接收驱动的访问询问，结合 `actor.rs` 解析真实 Python/脚本执行者与父进程链后回包决策。
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
-use crate::actor::ProcessTable;
-use crate::db::{Database, RuntimeSnapshot};
-use crate::dispatch::format_local_time;
+use crate::actor::{ActorType, ProcessTable, ResolvedActor};
+use crate::approval::{ApprovalBroker, ApprovalChoice, ApprovalPrompt};
+use crate::db::{Database, ProtectEval, RuntimeSnapshot};
+use crate::dispatch::{format_local_date, format_local_time};
 use crate::notify::Notifier;
 use crate::paths::PathMapper;
 
@@ -174,7 +177,7 @@ extern "system" {
     fn ResetEvent(handle: isize) -> i32;
     fn GetOverlappedResult(
         file: isize,
-        overlapped: *mut Overlapped,
+        overlapped: *mut c_void,
         bytes_transferred: *mut u32,
         wait: i32,
     ) -> i32;
@@ -201,6 +204,7 @@ impl DriverBridge {
         snapshot: Arc<RwLock<RuntimeSnapshot>>,
         db: Arc<Mutex<Database>>,
         notifier: Arc<Notifier>,
+        approval: Arc<ApprovalBroker>,
     ) -> Result<Arc<Self>, i32> {
         let name: Vec<u16> = std::ffi::OsStr::new(FILEBELL_PORT_NAME)
             .encode_wide()
@@ -227,9 +231,8 @@ impl DriverBridge {
         std::thread::Builder::new()
             .name("filebell-driver".to_string())
             .stack_size(256 * 1024)
-            .spawn(move || worker_bridge.message_loop(snapshot, db, notifier))
+            .spawn(move || worker_bridge.message_loop(snapshot, db, notifier, approval))
             .ok();
-
         Ok(bridge)
     }
 
@@ -283,12 +286,13 @@ impl DriverBridge {
         snapshot: Arc<RwLock<RuntimeSnapshot>>,
         db: Arc<Mutex<Database>>,
         notifier: Arc<Notifier>,
+        approval: Arc<ApprovalBroker>,
     ) {
         let mut mapper = PathMapper::new();
         let mut processes = ProcessTable::new();
+        let mut once_cache: HashMap<(u32, i64, &'static str), (Instant, bool)> = HashMap::new();
         let mut packet: Box<KernelGetMessagePacket> =
             Box::new(unsafe { std::mem::zeroed() });
-
         let event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
         if event == 0 {
             eprintln!("[内核] CreateEventW 失败，无法启动驱动决策工作线程");
@@ -318,7 +322,14 @@ impl DriverBridge {
             };
             if hr == HRESULT_IO_PENDING {
                 let mut transferred = 0u32;
-                let ok = unsafe { GetOverlappedResult(self.port, &mut ov, &mut transferred, 1) };
+                let ok = unsafe {
+                    GetOverlappedResult(
+                        self.port,
+                        (&mut ov as *mut Overlapped).cast::<c_void>(),
+                        &mut transferred,
+                        1,
+                    )
+                };
                 if ok == 0 {
                     let err = unsafe { GetLastError() };
                     eprintln!("[内核] GetOverlappedResult 退出：err={err}");
@@ -360,23 +371,81 @@ impl DriverBridge {
             let actor = processes.resolve(pid, &interpreters);
 
             let snap = snapshot.read().unwrap_or_else(|p| p.into_inner());
-            let (allow, decision_str, source_str, reply_source) =
-                if snap.is_ignored_process(&actor.exe_name)
-                    || snap.is_windows_shell_noise(&actor.exe_name, &dos_path)
-                {
-                    (true, "allowed", "ignore", FILEBELL_SOURCE_IGNORE)
-                } else if let Some(ref dir) = matched_dir {
-                    let (ok, dec, src) = snap.evaluate_protect(dir.id, action, &actor);
-                    let rsrc = if ok {
-                        FILEBELL_SOURCE_RULE_ALLOW
-                    } else {
-                        FILEBELL_SOURCE_RULE_DENY
-                    };
-                    (ok, dec, src, rsrc)
-                } else {
-                    (true, "allowed", "not_protected", FILEBELL_SOURCE_IGNORE)
-                };
+            let initial_eval = if snap.is_ignored_process(&actor.exe_name)
+                || snap.is_windows_shell_noise(&actor.exe_name, &dos_path)
+            {
+                ProtectEval::Allow("ignore")
+            } else if let Some(ref dir) = matched_dir {
+                snap.evaluate_protect(dir.id, action, &actor)
+            } else {
+                ProtectEval::Allow("not_protected")
+            };
             drop(snap);
+
+            let (allow, decision_str, source_str, reply_source) = match initial_eval {
+                ProtectEval::Allow("ignore") => {
+                    (true, "allowed", "ignore", FILEBELL_SOURCE_IGNORE)
+                }
+                ProtectEval::Allow("not_protected") => {
+                    (true, "allowed", "not_protected", FILEBELL_SOURCE_IGNORE)
+                }
+                ProtectEval::Allow(src) => (true, "allowed", src, FILEBELL_SOURCE_RULE_ALLOW),
+                ProtectEval::Deny(src) => (false, "denied", src, FILEBELL_SOURCE_RULE_DENY),
+                ProtectEval::Ask(_ask_src) => {
+                    let dir = matched_dir.as_ref().expect("matched_dir present for Ask");
+                    let now = Instant::now();
+                    once_cache.retain(|_, (exp, _)| *exp > now);
+                    let cache_key = (pid, dir.id, action);
+
+                    if let Some((_, cached_allow)) = once_cache.get(&cache_key).copied() {
+                        if cached_allow {
+                            (true, "allowed", "once_cache", FILEBELL_SOURCE_RULE_ALLOW)
+                        } else {
+                            (false, "denied", "once_cache", FILEBELL_SOURCE_RULE_DENY)
+                        }
+                    } else {
+                        let prompt = ApprovalPrompt {
+                            request_id: req.request_id,
+                            pid,
+                            action: action.to_string(),
+                            dir_path: dir.path.clone(),
+                            file_path: dos_path.clone(),
+                            actor_type: actor_type_str(actor.actor_type).to_string(),
+                            exe_name: actor.exe_name.clone(),
+                            exe_path: actor.exe_path.clone(),
+                            script_target: actor.script_target.clone(),
+                            chain_text: actor.ancestor_chain.join(" → "),
+                            is_inline: actor.actor_type == ActorType::Inline,
+                            timeout_secs: 28,
+                        };
+                        match approval.ask(prompt) {
+                            None => (false, "denied", "default_deny", FILEBELL_SOURCE_RULE_DENY),
+                            Some(ApprovalChoice::AllowOnce) => {
+                                once_cache.insert(cache_key, (now + Duration::from_secs(15), true));
+                                (true, "allowed", "user_allow_once", FILEBELL_SOURCE_RULE_ALLOW)
+                            }
+                            Some(ApprovalChoice::DenyOnce) => {
+                                once_cache.insert(cache_key, (now + Duration::from_secs(3), false));
+                                (false, "denied", "user_deny_once", FILEBELL_SOURCE_RULE_DENY)
+                            }
+                            Some(ApprovalChoice::AllowAlways) => {
+                                if actor.actor_type == ActorType::Inline {
+                                    once_cache
+                                        .insert(cache_key, (now + Duration::from_secs(15), true));
+                                    (true, "allowed", "user_allow_once", FILEBELL_SOURCE_RULE_ALLOW)
+                                } else {
+                                    persist_approval_rule(&db, &snapshot, dir.id, action, &actor, true);
+                                    (true, "allowed", "user_allow_always", FILEBELL_SOURCE_RULE_ALLOW)
+                                }
+                            }
+                            Some(ApprovalChoice::DenyAlways) => {
+                                persist_approval_rule(&db, &snapshot, dir.id, action, &actor, false);
+                                (false, "denied", "user_deny_always", FILEBELL_SOURCE_RULE_DENY)
+                            }
+                        }
+                    }
+                }
+            };
 
             let reply = KernelReplyMessagePacket {
                 flt_header: FilterReplyHeader {
@@ -456,6 +525,82 @@ impl DriverBridge {
             }
         }
         unsafe { CloseHandle(event) };
+    }
+}
+
+fn actor_type_str(t: ActorType) -> &'static str {
+    match t {
+        ActorType::Exe => "exe",
+        ActorType::Script => "script",
+        ActorType::Module => "module",
+        ActorType::Inline => "inline",
+    }
+}
+
+fn persist_approval_rule(
+    db_lock: &Arc<Mutex<Database>>,
+    snapshot_lock: &Arc<RwLock<RuntimeSnapshot>>,
+    dir_id: i64,
+    action: &str,
+    actor: &ResolvedActor,
+    allow: bool,
+) {
+    let existing = {
+        let snap = snapshot_lock.read().unwrap_or_else(|p| p.into_inner());
+        let exe_lower = actor.exe_name.to_lowercase();
+        let path_lower = actor.exe_path.to_lowercase();
+        let script_lower = actor.script_target.to_lowercase();
+        snap.rules
+            .iter()
+            .find(|r| {
+                r.dir_id == dir_id
+                    && match (actor.actor_type, r.actor_type.as_str()) {
+                        (ActorType::Exe, "exe") => r.exe_path.to_lowercase() == path_lower,
+                        (ActorType::Script, "script") | (ActorType::Module, "module") => {
+                            r.exe_name.to_lowercase() == exe_lower
+                                && !script_lower.is_empty()
+                                && r.script_path.to_lowercase() == script_lower
+                        }
+                        (ActorType::Inline, "inline") => r.exe_name.to_lowercase() == exe_lower,
+                        _ => false,
+                    }
+            })
+            .cloned()
+    };
+
+    let (read_p, write_p) = match (action == "read", allow) {
+        (true, true) => (
+            "allow",
+            existing.as_ref().map(|r| r.write_policy.as_str()).unwrap_or("ask"),
+        ),
+        (false, true) => ("allow", "allow"),
+        (true, false) => ("deny", "deny"),
+        (false, false) => (
+            existing.as_ref().map(|r| r.read_policy.as_str()).unwrap_or("ask"),
+            "deny",
+        ),
+    };
+
+    let chain_joined = actor.ancestor_chain.join(" → ");
+    let db = db_lock.lock().unwrap_or_else(|p| p.into_inner());
+    let res = db.upsert_rule(
+        existing.as_ref().map(|r| r.id),
+        dir_id,
+        actor_type_str(actor.actor_type),
+        &actor.exe_path,
+        &actor.script_target,
+        &chain_joined,
+        read_p,
+        write_p,
+        "实时审批弹窗保存",
+    );
+    if res.is_ok() {
+        let today = format_local_date();
+        if let Ok(new_snap) = db.snapshot(&today) {
+            drop(db);
+            let mut w = snapshot_lock.write().unwrap_or_else(|p| p.into_inner());
+            *w = new_snap;
+        }
     }
 }
 
