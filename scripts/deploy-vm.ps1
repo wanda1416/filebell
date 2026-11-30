@@ -7,9 +7,9 @@
 param(
     [string]$Remote = 'wanda@192.168.110.128',
     [string]$IdentityFile = 'C:/Users/wanghui/.ssh/id_rsa',
-    [switch]$SmokeTest,
     [switch]$Regression,
-    [switch]$CheckLogs
+    [switch]$CheckLogs,
+    [switch]$DumpAudits
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +21,26 @@ $sys = Join-Path $root 'dist\driver-test\FileBell.sys'
 $svc = Join-Path $root 'dist\filebell-service.exe'
 $ui  = Join-Path $root 'dist\filebell.exe'
 $win = Join-Path $root 'dist\filebell-window.exe'
+
+if ($DumpAudits) {
+    $q = @'
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'filebell-control', [System.IO.Pipes.PipeDirection]::InOut)
+$pipe.Connect(3000)
+$pipe.ReadMode = [System.IO.Pipes.PipeTransmissionMode]::Message
+$b = [Text.Encoding]::UTF8.GetBytes('{"cmd":"query_audits","limit":20}')
+$pipe.Write($b, 0, $b.Length); $pipe.Flush()
+$buf = New-Object byte[] 131072
+$n = $pipe.Read($buf, 0, $buf.Length); $pipe.Dispose()
+$resp = [Text.Encoding]::UTF8.GetString($buf, 0, $n) | ConvertFrom-Json
+foreach ($a in $resp.data) {
+    Write-Output ("{0} | {1} | pid={2} | {3} | {4}({5}) | exe={6} | script={7} | chain={8} | mask=0x{9:X} | file={10}" -f $a.ts, $a.mode, $a.pid, $a.action, $a.decision, $a.decision_source, $a.exe_name, $a.script_target, $a.chain_text, $a.desired_access, $a.file_path)
+}
+'@
+    $b64q = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($q))
+    & $ssh -i $IdentityFile -o BatchMode=yes $Remote "powershell -NoProfile -EncodedCommand $b64q"
+    exit 0
+}
 
 if ($CheckLogs) {
     & $ssh -i $IdentityFile -o BatchMode=yes $Remote 'powershell -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Write-Output ''=== OUT ===''; Get-Content $HOME\filebell-reg-out.log -Raw -ErrorAction SilentlyContinue; Write-Output ''=== ERR ===''; Get-Content $HOME\filebell-reg-err.log -Raw -ErrorAction SilentlyContinue; Write-Output ''=== PROCS ===''; Get-Process filebell* -ErrorAction SilentlyContinue | Select-Object Id,Name"'

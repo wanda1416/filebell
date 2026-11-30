@@ -5,7 +5,6 @@
 //! - 若驱动已加载，自动将 SQLite 中的受保护目录转换为 NT 设备路径下发内核，
 //!   并在工作线程中接收驱动的访问询问，结合 `actor.rs` 解析真实 Python/脚本执行者与父进程链后回包决策。
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
@@ -290,7 +289,7 @@ impl DriverBridge {
     ) {
         let mut mapper = PathMapper::new();
         let mut processes = ProcessTable::new();
-        let mut once_cache: HashMap<(u32, i64, &'static str), (Instant, bool)> = HashMap::new();
+        let mut session_grants: Vec<SessionGrant> = Vec::new();
         let mut packet: Box<KernelGetMessagePacket> =
             Box::new(unsafe { std::mem::zeroed() });
         let event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
@@ -394,14 +393,17 @@ impl DriverBridge {
                 ProtectEval::Ask(_ask_src) => {
                     let dir = matched_dir.as_ref().expect("matched_dir present for Ask");
                     let now = Instant::now();
-                    once_cache.retain(|_, (exp, _)| *exp > now);
-                    let cache_key = (pid, dir.id, action);
+                    session_grants.retain(|g| g.expires_at > now);
+                    let actor_key = build_actor_key(&actor);
 
-                    if let Some((_, cached_allow)) = once_cache.get(&cache_key).copied() {
-                        if cached_allow {
-                            (true, "allowed", "once_cache", FILEBELL_SOURCE_RULE_ALLOW)
+                    if let Some(grant) = session_grants
+                        .iter()
+                        .find(|g| g.matches(dir.id, action, pid, &actor_key, &actor))
+                    {
+                        if grant.allow {
+                            (true, "allowed", "session_grant", FILEBELL_SOURCE_RULE_ALLOW)
                         } else {
-                            (false, "denied", "once_cache", FILEBELL_SOURCE_RULE_DENY)
+                            (false, "denied", "session_deny", FILEBELL_SOURCE_RULE_DENY)
                         }
                     } else {
                         let prompt = ApprovalPrompt {
@@ -421,17 +423,40 @@ impl DriverBridge {
                         match approval.ask(prompt) {
                             None => (false, "denied", "default_deny", FILEBELL_SOURCE_RULE_DENY),
                             Some(ApprovalChoice::AllowOnce) => {
-                                once_cache.insert(cache_key, (now + Duration::from_secs(15), true));
+                                session_grants.push(SessionGrant::new(
+                                    dir.id,
+                                    pid,
+                                    actor_key,
+                                    actor.exe_name.to_lowercase(),
+                                    action != "read",
+                                    true,
+                                    now + Duration::from_secs(300),
+                                ));
                                 (true, "allowed", "user_allow_once", FILEBELL_SOURCE_RULE_ALLOW)
                             }
                             Some(ApprovalChoice::DenyOnce) => {
-                                once_cache.insert(cache_key, (now + Duration::from_secs(3), false));
+                                session_grants.push(SessionGrant::new(
+                                    dir.id,
+                                    pid,
+                                    actor_key,
+                                    actor.exe_name.to_lowercase(),
+                                    true,
+                                    false,
+                                    now + Duration::from_secs(15),
+                                ));
                                 (false, "denied", "user_deny_once", FILEBELL_SOURCE_RULE_DENY)
                             }
                             Some(ApprovalChoice::AllowAlways) => {
                                 if actor.actor_type == ActorType::Inline {
-                                    once_cache
-                                        .insert(cache_key, (now + Duration::from_secs(15), true));
+                                    session_grants.push(SessionGrant::new(
+                                        dir.id,
+                                        pid,
+                                        actor_key,
+                                        actor.exe_name.to_lowercase(),
+                                        action != "read",
+                                        true,
+                                        now + Duration::from_secs(300),
+                                    ));
                                     (true, "allowed", "user_allow_once", FILEBELL_SOURCE_RULE_ALLOW)
                                 } else {
                                     persist_approval_rule(&db, &snapshot, dir.id, action, &actor, true);
@@ -446,7 +471,6 @@ impl DriverBridge {
                     }
                 }
             };
-
             let reply = KernelReplyMessagePacket {
                 flt_header: FilterReplyHeader {
                     status: 0,
@@ -525,6 +549,84 @@ impl DriverBridge {
             }
         }
         unsafe { CloseHandle(event) };
+    }
+}
+
+struct SessionGrant {
+    dir_id: i64,
+    pid: u32,
+    actor_key: String,
+    exe_name_lower: String,
+    allow_write: bool,
+    allow: bool,
+    expires_at: Instant,
+}
+
+impl SessionGrant {
+    fn new(
+        dir_id: i64,
+        pid: u32,
+        actor_key: String,
+        exe_name_lower: String,
+        allow_write: bool,
+        allow: bool,
+        expires_at: Instant,
+    ) -> Self {
+        Self {
+            dir_id,
+            pid,
+            actor_key,
+            exe_name_lower,
+            allow_write,
+            allow,
+            expires_at,
+        }
+    }
+
+    fn matches(
+        &self,
+        dir_id: i64,
+        action: &str,
+        pid: u32,
+        actor_key: &str,
+        actor: &ResolvedActor,
+    ) -> bool {
+        if self.dir_id != dir_id {
+            return false;
+        }
+        if action != "read" && !self.allow_write {
+            return false;
+        }
+        if self.pid == pid || self.actor_key == actor_key {
+            return true;
+        }
+        // 链路覆盖：若被授权进程出现在当前调用链祖先中，子进程同样继承本次临时授权。
+        if !self.exe_name_lower.is_empty()
+            && actor
+                .ancestor_chain
+                .iter()
+                .any(|anc| anc.to_lowercase().contains(&self.exe_name_lower))
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn build_actor_key(actor: &ResolvedActor) -> String {
+    match actor.actor_type {
+        ActorType::Exe => format!("exe:{}", actor.exe_path.to_lowercase()),
+        ActorType::Script => format!(
+            "script:{}:{}",
+            actor.exe_name.to_lowercase(),
+            actor.script_target.to_lowercase()
+        ),
+        ActorType::Module => format!(
+            "module:{}:{}",
+            actor.exe_name.to_lowercase(),
+            actor.script_target.to_lowercase()
+        ),
+        ActorType::Inline => format!("inline:{}", actor.exe_name.to_lowercase()),
     }
 }
 
