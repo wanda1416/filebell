@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Filebell 文件门铃</title>
+  <!-- 底：深海军蓝圆角方 -->
+  <rect width="1024" height="1024" rx="224" fill="#0E1B2E"/>
+
+  <!-- 铃舌：琥珀色，从铃身下沿露出半圆 -->
+  <circle cx="512" cy="670" r="46" fill="#F2A63A"/>
+
+  <!-- 主体：一张纸的轮廓同时构成铃铛 -->
+  <path fill="#F7F8FA" d="M512 250
+    C430 250 366 314 366 402
+    C366 468 350 528 316 580
+    C296 610 312 646 350 646
+    L674 646
+    C712 646 728 610 708 580
+    C674 528 658 468 658 402
+    C658 314 594 250 512 250 Z"/>
+
+  <!-- 纸张折痕：只做一层浅浅的明暗，避免小尺寸变脏 -->
+  <path fill="none" stroke="#DFE3EA" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"
+        d="M436 292 L512 334 L588 292"/>
+</svg>

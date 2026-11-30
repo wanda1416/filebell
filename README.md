@@ -3,6 +3,8 @@
 [![CI](https://github.com/wanda1416/filebell/actions/workflows/ci.yml/badge.svg)](https://github.com/wanda1416/filebell/actions/workflows/ci.yml)
 [![Release](https://github.com/wanda1416/filebell/actions/workflows/release.yml/badge.svg)](https://github.com/wanda1416/filebell/actions/workflows/release.yml)
 
+<img src="assets/logo/filebell-logo-256.png" width="96" height="96" alt="Filebell 图标" align="right">
+
 > 受保护目录的访问门铃：谁想打开你的敏感文件，先按一下门铃。
 >
 > 给协作者 / Agent 的项目契约、上手入口、进度与踩坑记录见 [AGENTS.md](AGENTS.md)（克隆到任何工作区都自带）。

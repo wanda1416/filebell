@@ -26,13 +26,13 @@ use windows::Win32::UI::Shell::{
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
-    TrackPopupMenu, TranslateMessage, HCURSOR, HICON, IDI_APPLICATION, MB_ICONINFORMATION, MB_OK,
-    MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP,
-    WNDCLASSW, WS_OVERLAPPED,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HCURSOR, HICON,
+    IDI_APPLICATION, IMAGE_FLAGS, MB_ICONINFORMATION, MB_OK, MF_SEPARATOR, MF_STRING, MSG,
+    SW_RESTORE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -40,6 +40,45 @@ const WM_TRAYICON: u32 = WM_APP + 1;
 const IDM_MAIN: usize = 999;
 const TRAY_MUTEX_NAME: &str = "Local\\FileBellTraySingleInstance";
 const ERROR_ALREADY_EXISTS: u32 = 183;
+
+/// 编进二进制的应用图标（assets/logo/filebell.ico）。
+const APP_ICON_ICO: &[u8] = include_bytes!("../../assets/logo/filebell.ico");
+
+/// 从 ICO 里挑面积最大的一帧交给 user32，避免运行时依赖外部图标文件。
+fn app_icon() -> Option<HICON> {
+    let count = u16::from_le_bytes([*APP_ICON_ICO.get(4)?, *APP_ICON_ICO.get(5)?]) as usize;
+    let mut best: Option<(u32, usize, usize)> = None;
+    for index in 0..count {
+        let entry = 6 + index * 16;
+        let side = match *APP_ICON_ICO.get(entry)? {
+            0 => 256u32, // ICO 规范里 0 表示 256
+            width => width as u32,
+        };
+        let size = u32::from_le_bytes([
+            *APP_ICON_ICO.get(entry + 8)?,
+            *APP_ICON_ICO.get(entry + 9)?,
+            *APP_ICON_ICO.get(entry + 10)?,
+            *APP_ICON_ICO.get(entry + 11)?,
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            *APP_ICON_ICO.get(entry + 12)?,
+            *APP_ICON_ICO.get(entry + 13)?,
+            *APP_ICON_ICO.get(entry + 14)?,
+            *APP_ICON_ICO.get(entry + 15)?,
+        ]) as usize;
+        if offset.checked_add(size)? > APP_ICON_ICO.len() {
+            continue;
+        }
+        if best.map_or(true, |(area, _, _)| side * side > area) {
+            best = Some((side * side, offset, size));
+        }
+    }
+    let (_, offset, size) = best?;
+    unsafe {
+        CreateIconFromResourceEx(&APP_ICON_ICO[offset..offset + size], true, 0x0003_0000, 0, 0, IMAGE_FLAGS(0))
+            .ok()
+    }
+}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -372,7 +411,8 @@ unsafe extern "system" fn window_proc(
     let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
     if taskbar_created != 0 && message == taskbar_created {
         // 资源管理器重启会清空托盘区，这里重新加图标保持常驻。
-        if let Ok(icon) = unsafe { LoadIconW(None, IDI_APPLICATION) } {
+        let icon = app_icon().or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() });
+        if let Some(icon) = icon {
             add_tray_icon(hwnd, icon);
         }
         return LRESULT(0);
@@ -403,7 +443,9 @@ unsafe extern "system" fn window_proc(
 
 fn run() -> windows::core::Result<()> {
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None)?.0 });
-    let icon = unsafe { LoadIconW(None, IDI_APPLICATION)? };
+    let icon = app_icon()
+        .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() })
+        .ok_or_else(windows::core::Error::from_thread)?;
     let class_name = wide("FileBellTrayWindow");
     let window_title = wide("Filebell");
 
@@ -486,5 +528,14 @@ fn main() {
                 MB_OK | MB_ICONINFORMATION,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn embedded_icon_decodes() {
+        // ICO 若被改成 PNG 压缩帧或结构损坏，这里会直接暴露。
+        assert!(super::app_icon().is_some(), "assets/logo/filebell.ico 无法被 user32 解析");
     }
 }

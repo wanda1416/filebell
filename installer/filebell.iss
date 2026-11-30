@@ -29,6 +29,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\{#AppExeName}
+SetupIconFile=..\assets\logo\filebell.ico
 UninstallDisplayName={#AppName} {#AppVersion}
 CloseApplications=no
 

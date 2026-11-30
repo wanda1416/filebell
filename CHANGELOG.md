@@ -33,6 +33,7 @@
 - `scripts/sign-driver-test.ps1`、`scripts/deploy-vm.ps1`：虚拟机测试签名与一键 SSH/SCP 推送及实机内核回归脚本。
 - `.github/workflows/ci.yml`：CI，推送 `main` / PR 触发，检查 PowerShell 脚本语法、跑 service 与 ui 单元测试、构建 release 产物（驱动不在 CI 编译，需 WDK）。
 - `.github/workflows/release.yml`：tag 发布流水线，校验标签与三处 `Cargo.toml` 版本、本文件条目一致后，构建 Inno Setup 安装包与免安装 zip，生成 `SHA256SUMS.txt` 并自动创建 GitHub Release。
+- `assets/logo/`：确定“负空间铃铛”图标（深蓝圆角方 + 白纸铃身 + 琥珀铃舌），提供 SVG 母版、PNG 预览与多尺寸 `filebell.ico`；托盘与窗口图标改为内嵌资源加载，安装包同步使用该图标。
 - `docs/`：OBSERVE / ARCHITECTURE / BUILD / PROTOCOL / PLAN / REVIEW 及文档索引。
 - `README.md`、`AGENTS.md`：发行版安装方式、发行包边界与 CI / 发布流程说明。
 - 项目初始化：用户态骨架、构建 / 安装 / 卸载脚本；WDK 构建链验证通过并编译出未签名 `FileBell.sys`（仅测试签名环境可加载）。

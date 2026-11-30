@@ -87,6 +87,7 @@ filebell/
 │   └── build.rs                     slint-build 编译
 ├── tools/kernel-setup/  独立自签名内核驱动安装/卸载工具（编译时内嵌 FileBell.sys）
 ├── installer/   Inno Setup 6 安装脚本（默认观察模式）
+├── assets/logo/ 图标母版（SVG）、PNG 与多尺寸 filebell.ico
 ├── scripts/     构建 / 打包 / 安装 / 卸载 / 虚拟机部署脚本
 └── docs/        架构 / 观察模式 / 构建 / 协议，索引见 docs/README.md
 ```
