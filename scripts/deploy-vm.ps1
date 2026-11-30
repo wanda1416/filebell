@@ -9,7 +9,8 @@ param(
     [string]$IdentityFile = 'C:/Users/wanghui/.ssh/id_rsa',
     [switch]$Regression,
     [switch]$CheckLogs,
-    [switch]$DumpAudits
+    [switch]$DumpAudits,
+    [switch]$TestRelease
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +22,78 @@ $sys = Join-Path $root 'dist\driver-test\FileBell.sys'
 $svc = Join-Path $root 'dist\filebell-service.exe'
 $ui  = Join-Path $root 'dist\filebell.exe'
 $win = Join-Path $root 'dist\filebell-window.exe'
+
+if ($TestRelease) {
+    $setupExe = Join-Path $root 'dist\release\Filebell-Setup-0.2.0-x64.exe'
+    $kernExe  = Join-Path $root 'dist\release\Filebell-KernelMode-Setup-0.2.0-x64.exe'
+    Write-Host "==> 上传发行包至 $Remote" -ForegroundColor Cyan
+    & $scp -i $IdentityFile -o BatchMode=yes $setupExe $kernExe "${Remote}:filebell-staging/"
+    if ($LASTEXITCODE -ne 0) { throw "scp 上传发行包失败（exit $LASTEXITCODE）" }
+
+    $verifyScript = @'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$ErrorActionPreference = 'Continue'
+$stage = Join-Path $HOME 'filebell-staging'
+$setupExe = Join-Path $stage 'Filebell-Setup-0.2.0-x64.exe'
+$kernExe  = Join-Path $stage 'Filebell-KernelMode-Setup-0.2.0-x64.exe'
+
+function Ping-Service {
+    try {
+        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'filebell-control', [System.IO.Pipes.PipeDirection]::InOut)
+        $pipe.Connect(3000)
+        $pipe.ReadMode = [System.IO.Pipes.PipeTransmissionMode]::Message
+        $b = [Text.Encoding]::UTF8.GetBytes('{"cmd":"ping"}')
+        $pipe.Write($b, 0, $b.Length); $pipe.Flush()
+        $buf = New-Object byte[] 4096
+        $n = $pipe.Read($buf, 0, $buf.Length); $pipe.Dispose()
+        return [Text.Encoding]::UTF8.GetString($buf, 0, $n)
+    } catch {
+        return "PING_ERR: $($_.Exception.Message)"
+    }
+}
+
+Write-Output '=== STEP 1: 清理旧驱动，确保处于无驱动纯净起点 ==='
+fltmc unload FileBell 2>$null | Out-Null
+sc.exe delete FileBell 2>$null | Out-Null
+Remove-Item (Join-Path $env:SystemRoot 'System32\drivers\FileBell.sys') -Force -ErrorAction SilentlyContinue
+
+Write-Output '=== STEP 2: 静默安装主包 Filebell-Setup-0.2.0-x64.exe ==='
+$p = Start-Process -FilePath $setupExe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="desktopicon,autostart"' -Wait -PassThru
+Write-Output ("SETUP_EXIT: " + $p.ExitCode)
+Start-Sleep -Seconds 2
+$svc = Get-Service -Name 'FileBellService' -ErrorAction SilentlyContinue
+Write-Output ("SERVICE_STATUS: " + $svc.Status)
+$task = schtasks.exe /Query /TN 'FilebellTray' /FO LIST 2>&1 | Out-String
+Write-Output ("TASK_EXISTS: " + ($LASTEXITCODE -eq 0))
+Write-Output ("PING_OBSERVE: " + (Ping-Service))
+
+Write-Output '=== STEP 3: 运行独立工具本机自签并安装内核驱动 ==='
+& $kernExe --install
+Write-Output ("KERN_INSTALL_EXIT: " + $LASTEXITCODE)
+Start-Sleep -Seconds 2
+Write-Output ("PING_PROTECT: " + (Ping-Service))
+
+Write-Output '=== STEP 4: 运行独立工具卸载驱动并清理本机证书 ==='
+& $kernExe --uninstall
+Write-Output ("KERN_UNINSTALL_EXIT: " + $LASTEXITCODE)
+Start-Sleep -Seconds 2
+Write-Output ("PING_AFTER_UNINSTALL: " + (Ping-Service))
+
+Write-Output '=== STEP 5: 重新安装内核驱动，保持虚拟机就绪 ==='
+& $kernExe --install
+Write-Output ("KERN_REINSTALL_EXIT: " + $LASTEXITCODE)
+Start-Sleep -Seconds 2
+& $kernExe --status
+Write-Output ("PING_FINAL: " + (Ping-Service))
+'@
+    $tmpVer = Join-Path ([IO.Path]::GetTempPath()) 'filebell-vm-verify-release.ps1'
+    [IO.File]::WriteAllText($tmpVer, $verifyScript, [Text.UTF8Encoding]::new($true))
+    & $scp -i $IdentityFile -o BatchMode=yes $tmpVer "${Remote}:filebell-staging/verify-release.ps1"
+    Remove-Item $tmpVer -Force -ErrorAction SilentlyContinue
+    Write-Host '==> 执行实机发行包全链路验收' -ForegroundColor Cyan
+    & $ssh -i $IdentityFile -o BatchMode=yes $Remote 'powershell -NoProfile -ExecutionPolicy Bypass -File filebell-staging/verify-release.ps1'
+    exit $LASTEXITCODE
+}
 
 if ($DumpAudits) {
     $q = @'

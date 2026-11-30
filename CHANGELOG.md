@@ -11,6 +11,8 @@
 - `driver/`：PROTECT-M2 通信端口 `\FileBellPort`、协议 v2、`SYNC_DIRS` 动态目录下发、读/写/删判定（默认不加载）。
 - `service/`：对接内核端口 `DriverBridge`；托盘退出时经控制管道优雅停止服务。
 - `ui/`：默认软件渲染以兼容虚拟机；主窗口右侧内容溢出裁切修复；动态显示内核连接状态。
+- `installer/filebell.iss` + `scripts/package-release.ps1`：新增 Inno Setup 6 单文件发行包（`Filebell-Setup-0.2.0-x64.exe`），默认安装纯用户态观察版、自动注册 `FileBellService` 服务与可选高权限开机自启计划任务，支持覆盖升级停服与干净卸载。
+- `tools/kernel-setup/`：新增独立内核驱动自签名安装/卸载工具（`Filebell-KernelMode-Setup-0.2.0-x64.exe`，0.24 MB），内嵌未签名 `FileBell.sys` 与 `FileBell.inf`，不含任何厂商证书；由用户在本机现场生成唯一自签名证书、签名加载与一键卸载清理。
 - `scripts/sign-driver-test.ps1`、`scripts/deploy-vm.ps1`：虚拟机测试签名与一键 SSH/SCP 推送及实机内核回归脚本。
 
 ### 修复
