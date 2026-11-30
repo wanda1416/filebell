@@ -173,16 +173,15 @@ function Call-Pipe($json) {
     $pipe.Dispose()
     return [Text.Encoding]::UTF8.GetString($buf, 0, $n)
 }
-
 $dirs = ((Call-Pipe '{"cmd":"list_dirs"}') | ConvertFrom-Json).data
-if ($dirs.Count -gt 0) {
-    $dirId = [int64]$dirs[0].id
-    $null = Call-Pipe (@{ cmd='update_dir'; id=$dirId; path=$dirs[0].path; mode='protect'; enabled=$true; note='reg-protect' } | ConvertTo-Json -Compress)
+$targetDir = $dirs | Where-Object { $_.path -ieq 'C:\FileBellTest' } | Select-Object -First 1
+if ($targetDir) {
+    $dirId = [int64]$targetDir.id
+    $null = Call-Pipe (@{ cmd='update_dir'; id=$dirId; path=$targetDir.path; mode='protect'; enabled=$true; note='reg-protect' } | ConvertTo-Json -Compress)
 } else {
     $added = (Call-Pipe '{"cmd":"add_dir","path":"C:\\FileBellTest","mode":"protect","note":"reg-protect"}' | ConvertFrom-Json)
     $dirId = [int64]$added.data.id
 }
-
 $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
 # Case 1: 默认拒绝（无规则脚本读）
