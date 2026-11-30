@@ -313,10 +313,12 @@ impl Runtime {
             stop_event,
         );
 
+        let driver_connected = driver.is_some();
         let sink = Arc::new(AlertSink::new(
             snapshot_arc,
             db_arc,
             notifier,
+            driver_connected,
             log_dir,
             console,
             verbose,

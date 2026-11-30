@@ -113,28 +113,54 @@ fn show_balloon(hwnd: HWND, title: &str, text: &str) {
     }
 }
 
+static LAST_BALLOON_MS: AtomicU64 = AtomicU64::new(0);
+
 fn show_pending_alerts(hwnd: HWND) {
     let alerts = pipe::take_alerts();
     let Some(alert) = alerts.last() else {
         return;
     };
 
-    let process = alert
-        .process
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(&alert.process);
+    // 全局气泡节流（10 秒内最多弹 1 条），避免 Windows 通知中心排队连弹半小时；
+    // 完整明细全部保留在主窗口「行为审计」与日志中。
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_BALLOON_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 10_000 {
+        return;
+    }
+    LAST_BALLOON_MS.store(now_ms, Ordering::Relaxed);
+
+    let is_blocked = alert.process.starts_with("[已拦截:");
+    let process = if is_blocked {
+        alert.process.as_str()
+    } else {
+        alert
+            .process
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&alert.process)
+    };
 
     let mut body = format!(
-        "{process}（PID {}）打开了\n{}\n时间：{}",
+        "{process}（PID {}）\n{}\n时间：{}",
         alert.pid, alert.file, alert.time
     );
     if alerts.len() > 1 {
-        body.push_str(&format!("\n另有 {} 条，详见日志", alerts.len() - 1));
+        body.push_str(&format!("\n另有 {} 条，详见行为审计", alerts.len() - 1));
     }
-    body.push_str("\n仅提示，未阻止访问");
+    if !is_blocked {
+        body.push_str("\n观察模式：仅提示，未阻止访问");
+    }
 
-    show_balloon(hwnd, "Filebell · 文件访问提示", &body);
+    let title = if is_blocked {
+        "Filebell · 已拦截受保护文件访问"
+    } else {
+        "Filebell · 文件访问提示"
+    };
+    show_balloon(hwnd, title, &body);
 }
 
 fn remove_tray_icon(hwnd: HWND) {

@@ -5,6 +5,7 @@
 //! - 若驱动已加载，自动将 SQLite 中的受保护目录转换为 NT 设备路径下发内核，
 //!   并在工作线程中接收驱动的访问询问，结合 `actor.rs` 解析真实 Python/脚本执行者与父进程链后回包决策。
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
@@ -290,6 +291,7 @@ impl DriverBridge {
         let mut mapper = PathMapper::new();
         let mut processes = ProcessTable::new();
         let mut session_grants: Vec<SessionGrant> = Vec::new();
+        let mut notify_dedupe: HashMap<(i64, String, &'static str), Instant> = HashMap::new();
         let mut packet: Box<KernelGetMessagePacket> =
             Box::new(unsafe { std::mem::zeroed() });
         let event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
@@ -534,17 +536,32 @@ impl DriverBridge {
                 );
                 drop(db_guard);
 
-                if !allow {
-                    let display_actor = if actor.script_target.is_empty() {
-                        actor.exe_path.clone()
-                    } else {
-                        format!("{} ({})", actor.exe_name, actor.script_target)
-                    };
-                    let msg = format!(
-                        "v1\t{time}\t{pid}\t[已拦截:{action}] {display_actor}\t{dos_path}\t{:#x}",
-                        req.desired_access
+                // 通知粒度与审批保持一致：
+                // - 已放行、用户刚在弹窗里手动点拒绝、或处于短时去重窗口内，均不再弹冗余气泡；
+                // - 仅对后台静默拦截（永久禁止规则 / 无托盘默认拒绝）按「目录+主体+动作」60 秒去重后提示一次。
+                let should_toast = !allow
+                    && matches!(source_str, "rule_deny" | "default_deny");
+                if should_toast {
+                    let now = Instant::now();
+                    notify_dedupe.retain(|_, exp| *exp > now);
+                    let nkey = (
+                        matched_dir.as_ref().map(|d| d.id).unwrap_or(0),
+                        build_actor_key(&actor),
+                        action,
                     );
-                    notifier.send(&msg);
+                    if !notify_dedupe.contains_key(&nkey) {
+                        notify_dedupe.insert(nkey, now + Duration::from_secs(60));
+                        let display_actor = if actor.script_target.is_empty() {
+                            actor.exe_path.clone()
+                        } else {
+                            format!("{} ({})", actor.exe_name, actor.script_target)
+                        };
+                        let msg = format!(
+                            "v1\t{time}\t{pid}\t[已拦截:{action}] {display_actor}\t{dos_path}\t{:#x}",
+                            req.desired_access
+                        );
+                        notifier.send(&msg);
+                    }
                 }
             }
         }

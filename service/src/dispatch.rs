@@ -121,6 +121,7 @@ pub struct AlertSink {
     log: Mutex<AlertLog>,
     processes: Mutex<ProcessTable>,
     notifier: Arc<Notifier>,
+    driver_connected: bool,
     console: bool,
     verbose: bool,
     pub stats: Stats,
@@ -131,6 +132,7 @@ impl AlertSink {
         snapshot: Arc<RwLock<RuntimeSnapshot>>,
         db: Arc<Mutex<Database>>,
         notifier: Arc<Notifier>,
+        driver_connected: bool,
         log_dir: PathBuf,
         console: bool,
         verbose: bool,
@@ -143,6 +145,7 @@ impl AlertSink {
             log: Mutex::new(AlertLog::new(log_dir)),
             processes: Mutex::new(ProcessTable::new()),
             notifier,
+            driver_connected,
             console,
             verbose,
             stats: Stats::default(),
@@ -211,8 +214,12 @@ impl AlertSink {
         let Some(matched_dir) = snap.match_dir(&lower).cloned() else {
             return;
         };
+        // PROTECT 目录在内核驱动已连接时完全由 driver_client.rs 负责（已过滤纯元数据且与审批同粒度），
+        // ETW 观察通道不再对 PROTECT 目录重复写审计或弹元数据通知。
+        if self.driver_connected && matched_dir.mode.eq_ignore_ascii_case("protect") {
+            return;
+        }
         let interpreters = snap.settings.interpreters.clone();
-        drop(snap);
 
         // Explorer 等程序探测目录属性/图标时可能不带 FILE_DIRECTORY_FILE，但目标本身仍是目录；
         // 只在命中受保护目录后再查属性，过滤目录本身与子目录句柄，只报告真正的文件访问。
