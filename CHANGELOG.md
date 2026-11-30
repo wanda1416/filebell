@@ -11,7 +11,7 @@
 - `driver/`：PROTECT-M2 通信端口 `\FileBellPort`、协议 v2、`SYNC_DIRS` 动态目录下发、读/写/删判定（默认不加载）。
 - `service/`：对接内核端口 `DriverBridge`；托盘退出时经控制管道优雅停止服务。
 - `ui/`：默认软件渲染以兼容虚拟机；主窗口右侧内容溢出裁切修复；动态显示内核连接状态。
-- `scripts/sign-driver-test.ps1`：虚拟机测试签名脚本。
+- `scripts/sign-driver-test.ps1`、`scripts/deploy-vm.ps1`：虚拟机测试签名与一键 SSH/SCP 推送及实机内核回归脚本。
 
 ### 修复
 
@@ -22,11 +22,16 @@
 - `ui/src/bin/filebell-window.rs`：一键启动后的等待由阻塞 UI 线程改为 `slint::Timer::single_shot`。
 - `driver/src/Driver.c` + `Port.c`：卸载顺序改为「关端口 → `FltUnregisterFilter` → 释放端口锁」，避免在途回调访问已删除的 push lock。
 - `driver/src/PreCreate.c`：`MAXIMUM_ALLOWED` / `GENERIC_ALL` 归入写权限判定。
+- `driver/src/Port.c`：引入 `EX_RUNDOWN_REF` 保护在途 `FltSendMessage`，消除并发断连时的 `gClientPort` UAF 窗口。
+- `service/src/driver_client.rs`：`FilterGetMessage` 改为独立 `OVERLAPPED` + 专用手动重置事件，彻底消除与 `FilterSendMessage` 共享端口事件导致的 `HRESULT=0x80004005` 决策线程退出及访问方 15s 卡顿问题。
+- `service/src/control.rs`：解锁 `db` 后再调用 `DriverBridge::sync_dirs` 避免持锁跨阻塞 IPC；PROTECT 模式收紧控制管道 SDDL 为 `SY+BA` 并启用 `FILE_FLAG_FIRST_PIPE_INSTANCE`。
+- `service/src/notify.rs`：告警管道改用 `PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE`，收紧 `AU` 为只读 `GR`，补齐 `SecurityAttributes` 的 `#[repr(C)]`。
+- `service/src/db.rs`：启动时校验并加固 `%ProgramData%\Filebell`（拒绝 reparse point、应用 `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;AU)`）；目录规则拒绝包含 `..` 路径段。
 - `protocol/Protocol.h`：`FILEBELL_MAX_MESSAGE_SIZE` 由 4096 修正为 65536，与 `SYNC_DIRS` 实际大小一致。
 
 ### 已知问题
 
-见 [docs/REVIEW.md](docs/REVIEW.md)：控制面 ACL 与调用者校验、驱动 client port UAF 窗口、ETW 回调线程同步 IO、UI 同步 IPC 无超时等，列为后续项。
+见 [docs/REVIEW.md](docs/REVIEW.md)：P0 安全项已全部清零，剩余 P1/P2（`IRP_MJ_WRITE` / 重命名目标路径校验、ETW 异步写队列、UI 控制面超时等）列为后续迭代项。
 
 ## [0.2.0] - 2026-11-30
 

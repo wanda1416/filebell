@@ -4,12 +4,7 @@
 
 ## P0 — 启用 PROTECT 前必须处理
 
-| 位置 | 问题 | 建议 |
-|---|---|---|
-| `service/src/control.rs` | 控制管道 SDDL 为 `SY+BA+AU`（已登录用户全权），`handle_request` 不校验调用者身份。任意本地用户可改目录为 observe、把自身进程写进忽略名单、或添加 `C:\` 造成全盘拒绝。 | 按模式下发 SDDL：OBSERVE 允许 `AU`；PROTECT 收紧为 `SY+BA`，并用 `GetNamedPipeClientProcessId` + 令牌校验管理员。 |
-| `driver/src/Port.c` | `AskUserMode` 在锁内取出 `gClientPort` 后释放锁再 `FltSendMessage`，`Disconnect` 可并发 `FltCloseClientPort`，存在端口指针 UAF。 | 发送期间持有 rundown protection 或引用计数。 |
-| `service/src/notify.rs` | 告警管道同为 `AU` 可读，且未加 `FILE_FLAG_FIRST_PIPE_INSTANCE`，可被抢占或读取敏感路径。 | 收敛 DACL、加首实例标志。 |
-| `service/src/db.rs` | `%ProgramData%\Filebell` 未显式设 ACL/校验所有者，普通用户可预建目录接管并替换 `filebell.db`。 | 建目录时设 `SY+BA` DACL、校验 owner、拒绝 reparse point。 |
+本轮审阅列出的 4 项 P0（控制管道 PROTECT 模式 SDDL 与首实例防抢占、驱动 `EX_RUNDOWN_REF` 消除并发断连 UAF、告警管道 `PIPE_ACCESS_OUTBOUND` + 首实例 + `AU` 只读、数据目录防 reparse point 与 `SY+BA` 写保护 ACL）已全部修复并在测试虚拟机实机回归通过，详情见 [CHANGELOG.md](../CHANGELOG.md)。
 
 ## P1 — 影响稳定性 / 审计完整性
 
@@ -18,11 +13,9 @@
 | `driver/src/Driver.c` | 仅挂 CREATE/SETINFO/CLEANUP/CLOSE，未挂 `IRP_MJ_WRITE`；策略生效前已打开的句柄可继续写。 | 评估挂 `IRP_MJ_WRITE`（注意性能）。 |
 | `driver/src/PreCreate.c` | 重命名只校验源路径，未校验目标路径，可把外部文件改名进保护目录。 | 校验 `FileRenameInformation` 的目标路径。 |
 | `driver/src/Port.c` | 端口安全描述符用默认值，Connect 未校验令牌，注释承诺的「仅 SYSTEM/Admin」无代码保证。 | 显式 SDDL + Connect 内校验。 |
-| `service/src/control.rs` | 持 `db` 锁跨越 `bridge.sync_dirs` 等阻塞 IPC，ETW 回调需同锁，可能阻塞消费线程。 | 缩短持锁范围，解锁后再下发。 |
 | `service/src/dispatch.rs` | ETW 消费线程内同步做 `GetFileAttributesW`（网络路径可能长时间阻塞）+ SQLite 写入，无背压。 | 投递到独立写队列。 |
 | `ui/src/control.rs` | 同步 `ReadFile` 无超时，回调都在 UI 线程，服务卡住会冻结窗口。 | 重叠 IO + 超时，或移到后台线程。 |
 | `ui/src/main.rs` | 消息循环启动前同步 `ensure_service_running`（`runas` 会等 UAC），托盘启动卡顿；取消 UAC 无提示。 | 改为后台线程 + 结果回调提示。 |
-| `service/src/db.rs` | 规则路径只换斜杠、去尾分隔符，不解析 `..`、不限制根目录，`C:\A\..\B` 会静默不命中（fail-open）。 | `GetFullPathName` 规范化 + 拒绝 `..`。 |
 
 ## P2 — 体验与健壮性
 
@@ -36,7 +29,12 @@
 
 ## 验证基线
 
-- `cargo test --manifest-path service/Cargo.toml`：16 项通过。
-- `cargo build --release --manifest-path ui/Cargo.toml`：通过，无警告。
-- `.\scripts\build-driver.ps1`：0 警告 0 错误，产出未签名 `FileBell.sys`。
-- 驱动相关修复只做了编译验证，**未在测试签名虚拟机加载**，启用前需实机回归（蓝屏/挂起 IRP/卸载清理）。
+- `cargo test --manifest-path service/Cargo.toml`：16 项通过，0 警告。
+- `cargo build --release --manifest-path service/Cargo.toml`：通过，0 警告。
+- `MSBuild FileBell.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64`：0 警告 0 错误，测试签名产出 `dist/driver-test/FileBell.sys`。
+- 测试虚拟机 `vm-win11`（Windows 11 x64，`testsigning on`）实机全链路回归（`scripts/deploy-vm.ps1 -Regression`）：全部通过且服务 stderr 为空：
+  - 默认拒绝无规则脚本读取 `C:\FileBellTest\secret.txt`（1.3s 内返回 `Access is denied`，无卡顿/超时）；
+  - 内联脚本禁止设为永久允许（`block_inline_always` 生效）；
+  - 真实脚本配置「只读放行 + 写入拒绝」后：读取放行、写入拒绝、删除拒绝、文件保持完好；
+  - `%ProgramData%\Filebell` 确认生效 `D:PAI(A;OICI;FR;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`；
+  - 服务退出后 `fltmc unload FileBell` / `fltmc load FileBell` 干净卸载重载，无挂起与蓝屏。
