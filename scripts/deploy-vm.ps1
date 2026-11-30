@@ -116,13 +116,10 @@ foreach ($a in $resp.data) {
 }
 
 if ($CheckLogs) {
-    & $ssh -i $IdentityFile -o BatchMode=yes $Remote 'powershell -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Write-Output ''=== OUT ===''; Get-Content $HOME\filebell-reg-out.log -Raw -ErrorAction SilentlyContinue; Write-Output ''=== ERR ===''; Get-Content $HOME\filebell-reg-err.log -Raw -ErrorAction SilentlyContinue; Write-Output ''=== PROCS ===''; Get-Process filebell* -ErrorAction SilentlyContinue | Select-Object Id,Name"'
+if ($CheckLogs) {
+    & $ssh -i $IdentityFile -o BatchMode=yes $Remote 'powershell -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; sc.exe qc FileBell; Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\FileBell -ErrorAction SilentlyContinue; Get-AuthenticodeSignature C:\Windows\System32\drivers\FileBell.sys -ErrorAction SilentlyContinue | Format-List Status,StatusMessage,SignerCertificate; fltmc load FileBell"'
     exit 0
 }
-
-Write-Host "==> 上传最新产物至 $Remote" -ForegroundColor Cyan
-& $scp -i $IdentityFile -o BatchMode=yes $sys $svc $ui $win "${Remote}:filebell-staging/" 2>$null
-if ($LASTEXITCODE -ne 0) {
     & $ssh -i $IdentityFile -o BatchMode=yes $Remote 'mkdir filebell-staging' | Out-Null
     & $scp -i $IdentityFile -o BatchMode=yes $sys $svc $ui $win "${Remote}:filebell-staging/"
     if ($LASTEXITCODE -ne 0) { throw "scp 上传失败（exit $LASTEXITCODE）" }

@@ -257,36 +257,43 @@ Copy-Item $srcSys $dstSys -Force
 
 & sc.exe query FileBell 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) {{
-    & sc.exe config FileBell type= filesys start= demand error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' | Out-Null
+    & sc.exe config FileBell type= filesys start= demand error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' 2>$null | Out-Null
 }} else {{
-    & sc.exe create FileBell type= filesys start= demand error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' | Out-Null
+    & sc.exe create FileBell type= filesys start= demand error= normal binPath= '\SystemRoot\System32\drivers\FileBell.sys' 2>$null | Out-Null
 }}
-if ($LASTEXITCODE -ne 0) {{ throw '注册驱动服务 FileBell 失败' }}
 
 $svcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\FileBell'
-New-Item -Path $svcKey -Force | Out-Null
+if (-not (Test-Path $svcKey)) {{ New-Item -Path $svcKey -Force | Out-Null }}
 New-ItemProperty -Path $svcKey -Name DisplayName -Value 'FileBell' -Force | Out-Null
+New-ItemProperty -Path $svcKey -Name ImagePath -PropertyType ExpandString -Value '\SystemRoot\System32\drivers\FileBell.sys' -Force | Out-Null
+New-ItemProperty -Path $svcKey -Name Type -PropertyType DWord -Value 2 -Force | Out-Null
+New-ItemProperty -Path $svcKey -Name Start -PropertyType DWord -Value 3 -Force | Out-Null
+New-ItemProperty -Path $svcKey -Name ErrorControl -PropertyType DWord -Value 1 -Force | Out-Null
 New-ItemProperty -Path $svcKey -Name Group -Value 'FSFilter Activity Monitor' -Force | Out-Null
 New-ItemProperty -Path $svcKey -Name SupportedFeatures -PropertyType DWord -Value 1 -Force | Out-Null
 
 $instRoot = Join-Path $svcKey 'Instances'
-New-Item -Path $instRoot -Force | Out-Null
+if (-not (Test-Path $instRoot)) {{ New-Item -Path $instRoot -Force | Out-Null }}
 New-ItemProperty -Path $instRoot -Name DefaultInstance -Value 'FileBell Instance' -Force | Out-Null
 
 $instKey = Join-Path $instRoot 'FileBell Instance'
-New-Item -Path $instKey -Force | Out-Null
+if (-not (Test-Path $instKey)) {{ New-Item -Path $instKey -Force | Out-Null }}
 New-ItemProperty -Path $instKey -Name Altitude -Value '370045' -Force | Out-Null
 New-ItemProperty -Path $instKey -Name Flags -PropertyType DWord -Value 0 -Force | Out-Null
 
 Write-Host '==> [4/4] 加载内核微过滤驱动并激活 Filebell 保护模式' -ForegroundColor Cyan
-& fltmc.exe load FileBell
-if ($LASTEXITCODE -ne 0) {{
-    throw "fltmc load FileBell 失败（exit $LASTEXITCODE）。请确认 Secure Boot 已关闭且 testsigning 已生效。"
+try {{
+    & fltmc.exe load FileBell
+    if ($LASTEXITCODE -ne 0) {{
+        throw "fltmc load FileBell 失败（exit $LASTEXITCODE）。请确认 Secure Boot 已关闭且 testsigning 已生效。"
+    }}
+    & fltmc.exe filters | Select-String 'FileBell'
+}} finally {{
+    if ($wasRunning) {{
+        Start-Service -Name 'FileBellService' -ErrorAction SilentlyContinue
+    }}
 }}
-& fltmc.exe filters | Select-String 'FileBell'
-
 if ($wasRunning) {{
-    Start-Service -Name 'FileBellService' -ErrorAction SilentlyContinue
     Write-Host '    已重启 FileBellService，内核保护模式（PROTECT）已激活。' -ForegroundColor Green
 }} else {{
     Write-Host '    驱动已加载。启动 Filebell 后主窗口将显示「内核保护模式已激活」。' -ForegroundColor Green
