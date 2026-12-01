@@ -51,8 +51,9 @@ cargo test                   # service 与 ui 的单元测试
 
 ### ETW 采集（service）
 
-- Provider：`Microsoft-Windows-Kernel-File`，事件 ID 12/13。
-- `EnableTraceEx2` 的 `MatchAnyKeyword` 实际值是高位 `0x80000000000000A0`，匹配时用 `& 0x80` 判断（不要只看低位）。
+- Provider：`Microsoft-Windows-Kernel-File`，只消费 Create 事件（ID 12）；ID 13 是 Cleanup，不要当成 Create。
+- `EnableTraceEx2` 需要同时启用 `KERNEL_FILE_KEYWORD_FILENAME (0x10)` 与 `KERNEL_FILE_KEYWORD_CREATE (0x80)`：实测只订阅 CREATE 时 Create 事件取不到 `FileName`。ID 10/11（NameCreate/NameDelete）会被投递，但在 `is_create_event` 里提前过滤，不做 TDH 解析。
+- **ETW 热路径**：属性名编码到栈上、复用线程本地缓冲、未命中目录的事件不做 `to_lowercase` 分配；不要重新引入逐事件 `Vec`/小写字符串分配。
 - 需要管理员 / LocalSystem 权限；普通用户会 `ERROR_ACCESS_DENIED`（错误 5）。
 - TDH 按**属性名**取 `FileName` / `CreateOptions`，不要写死字段偏移——不同 Windows 版本的 manifest 布局不同。
 - **盘符映射**：`QueryDosDeviceW` 返回长度含结尾 NUL，必须裁掉；盘符大小写保留原样。多卷时**卷号大的优先**匹配，否则 `\Device\HarddiskVolume1` 会前缀抢走 `\Device\HarddiskVolume10`。

@@ -214,8 +214,11 @@ impl AlertSink {
             return;
         };
 
-        let lower = dos_path.to_lowercase();
         let snap = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
+        if !snap.any_dir_prefix_ci(&dos_path) {
+            return;
+        }
+        let lower = dos_path.to_lowercase();
         let Some(matched_dir) = snap.match_dir(&lower).cloned() else {
             return;
         };

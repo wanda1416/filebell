@@ -21,7 +21,8 @@ filebell-service.exe
 ```
 
 - ETW 会话名：`FileBell-Observe`，实时模式，`FlushTimer=1s`。
-- 只启用 `KERNEL_FILE_KEYWORD_FILENAME (0x10)` 与 `KERNEL_FILE_KEYWORD_CREATE (0x80)`，其他 I/O 事件不进用户态。
+- 同时启用 `KERNEL_FILE_KEYWORD_FILENAME (0x10)` 与 `KERNEL_FILE_KEYWORD_CREATE (0x80)`；实测只订阅 CREATE 时 Create 事件取不到 `FileName`，ID 10/11 在回调里提前过滤。
+- 热路径优化：属性名栈上编码、线程本地缓冲复用；未命中受保护目录的事件不做小写路径分配。
 - 目录打开（`CreateOptions & FILE_DIRECTORY_FILE`）直接丢弃。
 
 ## 配置

@@ -197,6 +197,31 @@ pub fn path_matches(path_lower: &str, prefix_lower: &str) -> bool {
     rest.starts_with('\\') && rest.len() > 1
 }
 
+/// 与 `path_matches` 同语义，但直接做 ASCII 大小写不敏感比较，避免为未命中的事件分配小写路径。
+pub fn path_matches_ci(path: &str, prefix_lower: &str) -> bool {
+    let trimmed = if path.len() > 3 {
+        path.trim_end_matches('\\')
+    } else {
+        path
+    };
+
+    let Some(head) = trimmed.get(..prefix_lower.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(prefix_lower) {
+        return false;
+    }
+
+    let rest = &trimmed[prefix_lower.len()..];
+    if rest.is_empty() {
+        return false;
+    }
+    if prefix_lower.ends_with('\\') {
+        return true;
+    }
+    rest.starts_with('\\') && rest.len() > 1
+}
+
 /// 零递归双指针通配符匹配（`*` 与 `?`，忽略 ASCII/Unicode 大小写），与内核 `FileBellWildcardMatch` 语义一致。
 pub fn wildcard_match_ci(text: &str, pattern: &str) -> bool {
     let t: Vec<char> = text.chars().flat_map(|c| c.to_uppercase()).collect();
@@ -275,6 +300,15 @@ mod tests {
         assert!(!path_matches("c:\\filebelltest\\\\", "c:\\filebelltest"));
         assert!(!path_matches("c:\\filebelltest2\\a.txt", "c:\\filebelltest"));
         assert!(path_matches("c:\\a.txt", "c:\\"));
+    }
+
+    #[test]
+    fn case_insensitive_prefix_matching() {
+        assert!(path_matches_ci("C:\\FileBellTest\\A.txt", "c:\\filebelltest"));
+        assert!(path_matches_ci("C:\\FILEBELLTEST\\sub\\a.txt", "c:\\filebelltest"));
+        assert!(!path_matches_ci("C:\\FileBellTest", "c:\\filebelltest"));
+        assert!(!path_matches_ci("C:\\FileBellTest2\\a.txt", "c:\\filebelltest"));
+        assert!(path_matches_ci("C:\\a.txt", "c:\\"));
     }
 
     #[test]

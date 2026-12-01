@@ -4,6 +4,7 @@
 //!
 //! 纯用户态，不挂载驱动、不拦截任何 I/O；结构体布局对齐 x64。
 
+use std::cell::RefCell;
 use std::ffi::{c_void, OsStr};
 use std::iter::once;
 use std::os::windows::ffi::OsStrExt;
@@ -33,7 +34,8 @@ const SESSION_GUID: Guid = Guid::new(
     [0x9C, 0x11, 0x3D, 0x5A, 0x8E, 0x42, 0x6F, 0x21],
 );
 
-/// 文件 Provider：只启用文件名与 Create 两类关键字。
+/// 文件 Provider：Create 事件需要同时订阅 FILENAME 关键字，否则事件里取不到 FileName。
+/// ID 10/11（NameCreate/NameDelete）仍会被投递，但在 `is_create_event` 里提前过滤，不做 TDH 解析。
 const KERNEL_FILE_KEYWORD_FILENAME: u64 = 0x10;
 const KERNEL_FILE_KEYWORD_CREATE: u64 = 0x80;
 const ENABLED_FILE_KEYWORDS: u64 = KERNEL_FILE_KEYWORD_FILENAME | KERNEL_FILE_KEYWORD_CREATE;
@@ -44,6 +46,7 @@ const KERNEL_PROCESS_KEYWORD_PROCESS: u64 = 0x10;
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 const WNODE_FLAG_TRACED_GUID: u32 = 0x0002_0000;
 const EVENT_TRACE_REAL_TIME_MODE: u32 = 0x0000_0100;
@@ -518,14 +521,15 @@ pub fn is_process_stop_event(record: *const EventRecord) -> bool {
         && unsafe { (*record).event_header.event_descriptor.id == 2 }
 }
 
-/// 事件是否值得按文件 Create 解析：ID 12/13 或带 CREATE 关键字。
+/// 事件是否值得按文件 Create 解析：ID 12 或带 CREATE 关键字。
+/// ID 13 在 manifest 中是 Cleanup，不在这里处理。
 pub fn is_create_event(record: *const EventRecord) -> bool {
     if !is_kernel_file_event(record) {
         return false;
     }
     let header = unsafe { &(*record).event_header };
     let id = header.event_descriptor.id;
-    id == 12 || id == 13 || (header.event_descriptor.keyword & KERNEL_FILE_KEYWORD_CREATE) != 0
+    id == 12 || (header.event_descriptor.keyword & KERNEL_FILE_KEYWORD_CREATE) != 0
 }
 
 pub fn event_process_id(record: *const EventRecord) -> u32 {
@@ -543,73 +547,90 @@ pub fn event_identity(record: *const EventRecord) -> (u16, u64) {
     }
 }
 
-/// 用 TDH 按属性名取 UTF-16 字符串。
+thread_local! {
+    /// ETW 回调线程独享的属性缓冲，避免每个事件重新分配。
+    static PROPERTY_BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 1024]);
+}
+
+/// 属性名都很短，直接编码到栈上；超长名字回退到堆。
+fn with_property_name<R>(name: &str, f: impl FnOnce(*const u16) -> R) -> Option<R> {
+    let mut buffer = [0u16; 32];
+    let mut len = 0usize;
+    for unit in name.encode_utf16() {
+        if len + 1 >= buffer.len() {
+            let wide: Vec<u16> = name.encode_utf16().chain(once(0)).collect();
+            return Some(f(wide.as_ptr()));
+        }
+        buffer[len] = unit;
+        len += 1;
+    }
+    buffer[len] = 0;
+    Some(f(buffer.as_ptr()))
+}
+
+/// 用 TDH 按属性名取 UTF-16 字符串。先直接写入复用缓冲，空间不足时才查询大小。
 pub fn property_unicode(record: *const EventRecord, name: &str) -> Option<String> {
-    let name_wide: Vec<u16> = name.encode_utf16().chain(once(0)).collect();
-    let descriptor = PropertyDataDescriptor {
-        property_name: name_wide.as_ptr(),
-        array_index: 0,
-        reserved: 0,
-    };
+    with_property_name(name, |name_ptr| {
+        let descriptor = PropertyDataDescriptor {
+            property_name: name_ptr,
+            array_index: 0,
+            reserved: 0,
+        };
 
-    let size = property_size(record, &descriptor)?;
-    if size == 0 || size > 65_536 {
-        return None;
-    }
+        PROPERTY_BUFFER.with(|cell| {
+            let mut buffer = cell.borrow_mut();
+            if buffer.len() < 1024 {
+                buffer.resize(1024, 0);
+            }
 
-    let mut buffer = vec![0u8; size as usize];
-    let rc = unsafe {
-        TdhGetProperty(
-            record,
-            0,
-            null(),
-            1,
-            &descriptor,
-            size,
-            buffer.as_mut_ptr(),
-        )
-    };
-    if rc != ERROR_SUCCESS {
-        return None;
-    }
+            let mut size = buffer.len() as u32;
+            let mut rc = unsafe {
+                TdhGetProperty(record, 0, null(), 1, &descriptor, size, buffer.as_mut_ptr())
+            };
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                let mut needed = 0u32;
+                let size_rc = unsafe {
+                    TdhGetPropertySize(record, 0, null(), 1, &descriptor, &mut needed)
+                };
+                if size_rc != ERROR_SUCCESS || needed == 0 || needed > 65_536 {
+                    return None;
+                }
+                buffer.resize(needed as usize, 0);
+                size = needed;
+                rc = unsafe {
+                    TdhGetProperty(record, 0, null(), 1, &descriptor, size, buffer.as_mut_ptr())
+                };
+            }
+            if rc != ERROR_SUCCESS {
+                return None;
+            }
 
-    let count = size as usize / 2;
-    let words = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u16, count) };
-    let end = words.iter().position(|&word| word == 0).unwrap_or(count);
-    Some(String::from_utf16_lossy(&words[..end]))
+            let count = size as usize / 2;
+            let words = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u16, count) };
+            let end = words.iter().position(|&word| word == 0).unwrap_or(count);
+            Some(String::from_utf16_lossy(&words[..end]))
+        })
+    })
+    .flatten()
 }
 
 pub fn property_u32(record: *const EventRecord, name: &str) -> Option<u32> {
-    let name_wide: Vec<u16> = name.encode_utf16().chain(once(0)).collect();
-    let descriptor = PropertyDataDescriptor {
-        property_name: name_wide.as_ptr(),
-        array_index: 0,
-        reserved: 0,
-    };
-
-    let size = property_size(record, &descriptor)?;
-    if size != 4 {
-        return None;
-    }
-
-    let mut buffer = [0u8; 4];
-    let rc = unsafe {
-        TdhGetProperty(record, 0, null(), 1, &descriptor, 4, buffer.as_mut_ptr())
-    };
-    if rc != ERROR_SUCCESS {
-        return None;
-    }
-
-    Some(u32::from_le_bytes(buffer))
-}
-
-fn property_size(record: *const EventRecord, descriptor: &PropertyDataDescriptor) -> Option<u32> {
-    let mut size = 0u32;
-    let rc = unsafe { TdhGetPropertySize(record, 0, null(), 1, descriptor, &mut size) };
-    if rc != ERROR_SUCCESS {
-        return None;
-    }
-    Some(size)
+    with_property_name(name, |name_ptr| {
+        let descriptor = PropertyDataDescriptor {
+            property_name: name_ptr,
+            array_index: 0,
+            reserved: 0,
+        };
+        let mut buffer = [0u8; 4];
+        let rc = unsafe {
+            TdhGetProperty(record, 0, null(), 1, &descriptor, 4, buffer.as_mut_ptr())
+        };
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        Some(u32::from_le_bytes(buffer))
+    })
+    .flatten()
 }
 
 fn error_hint(code: u32) -> &'static str {

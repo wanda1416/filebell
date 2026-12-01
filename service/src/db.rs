@@ -181,6 +181,15 @@ pub struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
+    /// 无分配快速预筛：先大小写不敏感地看路径是否落在任一受保护目录下。
+    /// 绝大多数系统事件在这里直接返回，不再分配小写路径。
+    pub fn any_dir_prefix_ci(&self, dos_path: &str) -> bool {
+        self.dirs
+            .iter()
+            .filter(|d| d.enabled)
+            .any(|d| config::path_matches_ci(dos_path, &d.path_lower))
+    }
+
     pub fn match_dir(&self, dos_path_lower: &str) -> Option<&ProtectedDir> {
         let best_exclude_len = self
             .settings

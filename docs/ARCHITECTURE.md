@@ -15,7 +15,7 @@
 
 ```text
 Microsoft-Windows-Kernel-File（ETW）
-        │  Create（ID 12/13，keyword 0x80）
+        │  Create（ID 12，keyword 0x80）
         ▼
 filebell-service.exe（LocalSystem / 管理员）
         │  TDH 解码 FileName · 进程链与执行者识别 · NT 路径转盘符 · 边界匹配 · 去重
