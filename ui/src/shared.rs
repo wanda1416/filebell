@@ -174,8 +174,18 @@ pub fn ensure_service_running() -> Result<bool, String> {
     Ok(false)
 }
 
-/// 通知由托盘拉起的后台服务（`--background`）优雅退出；正式 Windows 服务会忽略该消息。
+/// 通知后台服务优雅退出；托盘退出时会先调用它，再等待服务真正停止。
+/// 控制管道可能正被主窗口占用，因此最多重试 2 秒。
 pub fn request_service_shutdown() {
+    for _ in 0..20 {
+        if send_shutdown_request() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn send_shutdown_request() -> bool {
     let ctrl: Vec<u16> = std::ffi::OsStr::new(CONTROL_PIPE_NAME)
         .encode_wide()
         .chain(once(0))
@@ -183,7 +193,7 @@ pub fn request_service_shutdown() {
     if unsafe { WaitNamedPipeW(ctrl.as_ptr(), 300) } == 0
         && (unsafe { GetLastError() }) != ERROR_PIPE_BUSY
     {
-        return;
+        return false;
     }
     let handle = unsafe {
         CreateFileW(
@@ -197,11 +207,11 @@ pub fn request_service_shutdown() {
         )
     };
     if handle == INVALID_HANDLE_VALUE || handle == 0 {
-        return;
+        return false;
     }
     let payload = br#"{"cmd":"shutdown"}"#;
     let mut written = 0u32;
-    let _ = unsafe {
+    let wrote = unsafe {
         WriteFile(
             handle,
             payload.as_ptr(),
@@ -209,19 +219,35 @@ pub fn request_service_shutdown() {
             &mut written,
             std::ptr::null_mut(),
         )
-    };
-    let mut buf = [0u8; 256];
-    let mut read = 0u32;
-    let _ = unsafe {
-        ReadFile(
-            handle,
-            buf.as_mut_ptr() as *mut std::ffi::c_void,
-            buf.len() as u32,
-            &mut read,
-            std::ptr::null_mut(),
-        )
-    };
+    } != 0
+        && written as usize == payload.len();
+    if wrote {
+        let mut buf = [0u8; 256];
+        let mut read = 0u32;
+        let _ = unsafe {
+            ReadFile(
+                handle,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                buf.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+    }
     unsafe { CloseHandle(handle) };
+    wrote
+}
+
+/// 等待后台服务停止；返回 `true` 表示在超时前已停止。
+pub fn wait_for_service_stop(timeout_ms: u64) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed().as_millis() < timeout_ms as u128 {
+        if !service_running() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    !service_running()
 }
 
 pub fn default_config_text() -> String {

@@ -73,7 +73,7 @@ Get-Content C:\FileBellTest\secret.txt
 Expected: a tray balloon saying “xxx opened C:\FileBellTest\secret.txt (alert only, access not blocked)”, plus a new row in
 `%ProgramData%\Filebell\logs\alerts-YYYYMMDD.csv`. The file itself is still read normally.
 
-The tray stays resident and re-adds its icon after Explorer restarts. Its context menu contains **Open main window / Usage tips / Open log directory / About / Exit**; it also shows a one-time “alert only, no blocking” balloon at startup.
+The tray stays resident and re-adds its icon after Explorer restarts. Its context menu contains **Open main window / Usage tips / Open log directory / About / Exit**; it also shows a one-time “alert only, no blocking” balloon at startup. **Exit** asks for confirmation, then stops the background service as well, so no headless service is left running.
 
 The tray and the main window are separate processes: `filebell.exe` is a pure native Win32 tray entry point with a small resident footprint. Clicking “Open main window” launches `filebell-window.exe` (Slint UI); closing the window exits that process and releases the UI framework memory while the tray keeps running.
 

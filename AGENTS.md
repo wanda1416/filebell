@@ -46,6 +46,7 @@ cargo test                   # service 与 ui 的单元测试
 ### 架构决策
 
 - **双进程 UI 是刻意的**：托盘主进程 `filebell.exe` 是纯原生 Win32、**不链接 Slint**，常驻内存才低（本机 ~9MB）；主窗口 `filebell-window.exe` 才链接 Slint，按需启动、关窗即退出，框架内存（~125MB）随进程整体释放。不要把 Slint 引进托盘进程。
+- **托盘退出必须停止服务**：托盘是唯一交互入口，退出时经控制管道 `shutdown` 停止 `FileBellService` 并等待其退出，不能留下没有界面的常驻服务；正式服务与 `--background` 都要接受该命令。
 - 两进程共享 [ui/src/shared.rs](ui/src/shared.rs) 读配置与 CSV；托盘通过 `FindWindowW("Filebell · 文件门铃")` 激活已开窗口，否则 `spawn` 同目录的 `filebell-window.exe`。
 
 ### ETW 采集（service）

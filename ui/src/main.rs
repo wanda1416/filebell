@@ -30,7 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
     LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HCURSOR, HICON,
-    IDI_APPLICATION, IMAGE_FLAGS, MB_ICONINFORMATION, MB_OK, MF_SEPARATOR, MF_STRING, MSG,
+    IDI_APPLICATION, IDYES, IMAGE_FLAGS, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MF_SEPARATOR, MF_STRING, MSG,
     SW_RESTORE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
@@ -337,6 +338,21 @@ fn message_box(text: &str) {
     }
 }
 
+/// 退出前确认是否连同后台服务一起停止。
+fn confirm_stop_service() -> bool {
+    let body = wide("退出 Filebell 将同时停止后台服务，受保护目录不再被监控。\r\n\r\n确定退出吗？");
+    let caption = wide("退出 Filebell");
+
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_YESNO | MB_ICONWARNING,
+        ) == IDYES
+    }
+}
+
 fn show_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -386,7 +402,13 @@ fn show_menu(hwnd: HWND) {
 
         match command.0 as usize {
             IDM_EXIT => {
-                shared::request_service_shutdown();
+                if shared::service_running() {
+                    if !confirm_stop_service() {
+                        return;
+                    }
+                    shared::request_service_shutdown();
+                    shared::wait_for_service_stop(5000);
+                }
                 let _ = DestroyWindow(hwnd);
             }
             IDM_MAIN => launch_window(),

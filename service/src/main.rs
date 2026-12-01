@@ -393,6 +393,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 
     report_status(SERVICE_START_PENDING, 1);
     create_stop_event();
+    // 正式服务同样接受控制管道的 shutdown：托盘是唯一的交互入口，
+    // 退出托盘后用户不应再面对一个没有界面的常驻服务。
+    ALLOW_PIPE_SHUTDOWN.store(true, Ordering::SeqCst);
 
     match Runtime::start(false, false) {
         Ok(runtime) => {

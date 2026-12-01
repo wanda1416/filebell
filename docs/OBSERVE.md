@@ -67,6 +67,8 @@ sc.exe delete FileBellService
 
 服务以 LocalSystem 运行，满足 ETW 权限要求。
 
+托盘右键「退出」会先确认，再经控制管道停止 `FileBellService` 并等待其退出；也可以在服务管理器或 `sc.exe stop FileBellService` 中停止。
+
 ## 日志
 
 `%ProgramData%\Filebell\logs\alerts-YYYYMMDD.csv`，按天切分，UTF-8，列：
