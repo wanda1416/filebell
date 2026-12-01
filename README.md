@@ -79,6 +79,13 @@ The tray and the main window are separate processes: `filebell.exe` is a pure na
 
 The main window has four pages: **Protected directories** (directory cards with details; add/edit in a separate modal, using the system folder picker), **Audit** (multi-dimensional filters, timeline and grouped-by-actor views, call-chain details, CSV export), **Overview** (service and driver status, today's match count), and **Global settings** (interpreter allowlist, ignored processes, log retention). Directory and rule changes go through the control pipe, are validated by the service, and apply **without a restart**.
 
+<p align="center">
+  <img src="docs/images/ui-directories.png" width="49%" alt="Protected directories page">
+  <img src="docs/images/ui-audit.png" width="49%" alt="Audit log page">
+</p>
+
+*Protected directories and audit log views (username masked).*
+
 See [CHANGELOG.md](CHANGELOG.md) for version history and [docs/](docs/README.md) for all documentation (currently in Chinese).
 
 To install as a Windows service instead (administrator; note the service name `FileBellService` differs from the kernel driver name `FileBell`):

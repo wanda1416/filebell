@@ -79,6 +79,13 @@ Get-Content C:\FileBellTest\secret.txt
 
 主窗口四页：**受保护目录**（目录卡片列表 + 详情，添加/编辑走独立弹层，路径用系统文件夹选择器）、**行为审计**（多维筛选、时间明细/按执行者聚合双视图、调用链详情、导出 CSV）、**概览**（服务与驱动状态、今日命中统计）、**全局设置**（解释器名单、忽略进程、日志保留策略）。目录与规则变更经控制管道交给后台服务校验并**热生效**，无需重启。
 
+<p align="center">
+  <img src="docs/images/ui-directories.png" width="49%" alt="受保护目录页面">
+  <img src="docs/images/ui-audit.png" width="49%" alt="行为审计页面">
+</p>
+
+*受保护目录与行为审计界面（用户名已打码）。*
+
 版本变更见 [CHANGELOG.md](CHANGELOG.md)，全部文档见 [docs/](docs/README.md)。
 
 也可以用 Windows 服务方式安装后常驻（管理员，注意服务名用 `FileBellService`，与内核驱动名 `FileBell` 区分）：
