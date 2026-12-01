@@ -322,9 +322,12 @@ fn build_properties(name: &[u16]) -> Vec<u64> {
         (*p).wnode.flags = WNODE_FLAG_TRACED_GUID;
         (*p).wnode.client_context = 1; // QPC 时间戳
         (*p).wnode.guid = SESSION_GUID;
-        (*p).buffer_size = 64 * 1024;
-        (*p).minimum_buffers = 4;
-        (*p).maximum_buffers = 16;
+        // BufferSize 的单位是 KB（文档：最小 4，最大 16384）。曾误写成 64 * 1024，
+        // 被 ETW 当成 64MB 后钳制到 16MB 上限；实时会话的缓冲区下限又是 2 × CPU
+        // 逻辑核（16 核 → 32 个），消费端因此映射 32 × 16MB ≈ 512MB 私有内存。
+        (*p).buffer_size = 64;
+        (*p).minimum_buffers = 32;
+        (*p).maximum_buffers = 64;
         (*p).flush_timer = 1;
         (*p).log_file_mode = EVENT_TRACE_REAL_TIME_MODE;
         (*p).logger_name_offset = props_size as u32;

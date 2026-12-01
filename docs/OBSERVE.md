@@ -20,7 +20,7 @@ filebell-service.exe
                                              └──► filebell-window.exe（Slint，关闭即退出）
 ```
 
-- ETW 会话名：`FileBell-Observe`，实时模式，`FlushTimer=1s`。
+- ETW 会话名：`FileBell-Observe`，实时模式，`FlushTimer=1s`，缓冲区 64KB × 32–64 个。`EVENT_TRACE_PROPERTIES.BufferSize` 的单位是 **KB**（64 = 64KB），实时会话缓冲区下限是 2 × CPU 逻辑核；若按字节误填（如 `64 * 1024`）会被钳制到 16MB 上限，消费端将映射 32 × 16MB ≈ 512MB 私有内存。
 - 同时启用 `KERNEL_FILE_KEYWORD_FILENAME (0x10)` 与 `KERNEL_FILE_KEYWORD_CREATE (0x80)`；实测只订阅 CREATE 时 Create 事件取不到 `FileName`，ID 10/11 在回调里提前过滤。
 - 热路径优化：属性名栈上编码、线程本地缓冲复用；未命中受保护目录的事件不做小写路径分配。
 - 目录打开（`CreateOptions & FILE_DIRECTORY_FILE`）直接丢弃。

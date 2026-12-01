@@ -54,6 +54,7 @@ cargo test                   # service 与 ui 的单元测试
 - Provider：`Microsoft-Windows-Kernel-File`，只消费 Create 事件（ID 12）；ID 13 是 Cleanup，不要当成 Create。
 - `EnableTraceEx2` 需要同时启用 `KERNEL_FILE_KEYWORD_FILENAME (0x10)` 与 `KERNEL_FILE_KEYWORD_CREATE (0x80)`：实测只订阅 CREATE 时 Create 事件取不到 `FileName`。ID 10/11（NameCreate/NameDelete）会被投递，但在 `is_create_event` 里提前过滤，不做 TDH 解析。
 - **ETW 热路径**：属性名编码到栈上、复用线程本地缓冲、未命中目录的事件不做 `to_lowercase` 分配；不要重新引入逐事件 `Vec`/小写字符串分配。
+- **`EVENT_TRACE_PROPERTIES.BufferSize` 的单位是 KB**：64 = 64KB，最小 4、最大 16384（16MB）。实时会话的缓冲区数量下限是 2 × CPU 逻辑核（16 核 → 32 个）。曾误按字节写成 `64 * 1024`，被 ETW 钳到 16MB，消费端因此映射 32 × 16MB ≈ 512MB 私有内存；改动这里必须同时观测服务私有内存与空载 CPU。
 - 需要管理员 / LocalSystem 权限；普通用户会 `ERROR_ACCESS_DENIED`（错误 5）。
 - TDH 按**属性名**取 `FileName` / `CreateOptions`，不要写死字段偏移——不同 Windows 版本的 manifest 布局不同。
 - **盘符映射**：`QueryDosDeviceW` 返回长度含结尾 NUL，必须裁掉；盘符大小写保留原样。多卷时**卷号大的优先**匹配，否则 `\Device\HarddiskVolume1` 会前缀抢走 `\Device\HarddiskVolume10`。
